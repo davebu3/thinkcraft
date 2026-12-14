@@ -1,3 +1,41 @@
+# ThinkCraft
+
+**ThinkCraft is built on top of ArtCraft’s [DeckCraft presentation editor](https://github.com/storytold/deckcraft).** This independent extension adds a **ThinkCraft** tab to [DeckCraft 0.20.0](https://github.com/storytold/deckcraft/tree/v0.20.0) for workbook-linked business charts and annotations that follow the data. [GridCraft](https://github.com/storytold/gridcraft) is the tested workbook companion.
+
+[Read the user guide](docs/thinkcraft-user-guide.md) to build your first chart, link it to a workbook, or add an annotation.
+
+## What you can do
+
+- Create a chart from a grouped chart menu, then enter data or paste a table from a spreadsheet. Set waterfall totals and work with combo, Mekko, scatter, and bubble charts.
+- Link charts and text on a slide to saved workbooks. Choose a sheet and range in DeckCraft, preview the saved values, and refresh when the workbook changes.
+- Click chart elements on the slide to format them. Drag supported points to change local chart values, or drag arrow handles to reattach them to data.
+- Add CAGR and difference arrows, reference lines, and axis breaks. Reference lines can follow a data point or use a fixed benchmark.
+
+ThinkCraft saves editable charts in `.deckcraft` files. For charts with ThinkCraft annotations or element formatting, PPTX export includes a rendered preview and retains the editable chart for reopening in DeckCraft.
+
+## Build and run on Windows
+
+The tested setup uses Windows x64, DeckCraft 0.20.0, and GridCraft 0.20.0. Build the prototype from source with [Rust 1.95 or newer](https://rustup.rs/) and the [Windows MSVC prerequisites](https://rust-lang.github.io/rustup/installation/windows-msvc.html), including the Windows SDK. Run these commands in a Developer PowerShell for Visual Studio:
+
+```powershell
+git clone https://github.com/davebu3/thinkcraft.git
+cd thinkcraft
+cargo build --release --locked -p deckcraft --features thinkcraft-local
+.\target\release\deckcraft.exe
+```
+
+The `thinkcraft-local` feature gives the Windows build its own app identity and settings. Install [GridCraft 0.20.0](https://github.com/storytold/gridcraft/releases/tag/v0.20.0) if you want to create or edit the workbooks in GridCraft. ThinkCraft reads the saved `.xlsx` or `.xlsm` file directly.
+
+## Project and credits
+
+ThinkCraft is a community prototype. The [upstream DeckCraft README](#upstream-deckcraft-readme) below describes ArtCraft’s presentation editor, official downloads, and roadmap.
+
+See [ThinkCraft's MIT license](LICENSE) and the upstream [MIT](LICENSE-MIT) and [Apache 2.0](LICENSE-APACHE) licenses. [NOTICE](NOTICE) and [ATTRIBUTION.md](ATTRIBUTION.md) describe upstream and third-party material.
+
+---
+
+## Upstream DeckCraft README
+
 <p align="center">
   <a href="https://getartcraft.com/">
     <picture>
