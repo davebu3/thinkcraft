@@ -1,0 +1,22 @@
+[package]
+name = "deckcraft-xlsx-source"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Read-only local XLSX/XLSM data source reader for DeckCraft visualization links"
+
+[lints]
+workspace = true
+
+[dependencies]
+quick-xml = { workspace = true }
+zip = { workspace = true }
+thiserror = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { version = "0.11", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+inspect_path = "=0.5.2"
+
+[dev-dependencies]
+zip = { workspace = true }
