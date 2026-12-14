@@ -1,7 +1,203 @@
 use super::{
-    ColorRef, Fill, Result, RunKind, SchemeSlot, Session, TextBody, Value, Xfrm, add_shape, bad, bool_or, bool_param, json, new_text_box, ok,
-    str_param, usize_param,
+    ColorRef, Fill, Result, RunKind, SchemeSlot, Session, ShapeKind, TextBody, Value, Xfrm, add_shape, bad, bool_or, bool_param, json, new_text_box,
+    ok, str_param, usize_param,
 };
+use crate::TextSel;
+use deckcraft_model::text::Run;
+
+const THINKCRAFT_TEXT_LINK_TAG: &str = "thinkcraft.textLink.v1";
+
+pub(super) fn thinkcraft_text_field_bind(s: &mut Session, p: &Value) -> Result<Value> {
+    let value = str_param(p, "value").ok_or_else(|| bad("thinkcraft.textFieldBind", "missing `value`"))?.to_owned();
+    let field_id = str_param(p, "fieldId")
+        .filter(|id| !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .ok_or_else(|| bad("thinkcraft.textFieldBind", "`fieldId` must use letters, numbers, or hyphens"))?
+        .to_owned();
+    let binding = p.get("binding").cloned().filter(Value::is_object).ok_or_else(|| bad("thinkcraft.textFieldBind", "missing binding metadata"))?;
+    let id = p
+        .get("id")
+        .and_then(Value::as_u64)
+        .map(|id| deckcraft_model::ShapeId(id as u32))
+        .or_else(|| s.doc().ok()?.selection.text.as_ref().filter(|selection| !selection.notes).map(|selection| selection.shape))
+        .ok_or_else(|| bad("thinkcraft.textFieldBind", "select text in a text box"))?;
+    let (start, end) = s
+        .doc()?
+        .selection
+        .text
+        .as_ref()
+        .filter(|selection| !selection.notes && selection.shape == id && selection.is_range())
+        .map(TextSel::ordered)
+        .ok_or_else(|| bad("thinkcraft.textFieldBind", "select the text to bind before applying"))?;
+    s.edit(|doc, selection| {
+        let slide = doc.slides.get_mut(selection.slide).ok_or_else(|| bad("thinkcraft.textFieldBind", "no active slide"))?;
+        let shape = deckcraft_model::find_shape_mut(&mut std::sync::Arc::make_mut(slide).shapes, id)
+            .ok_or_else(|| bad("thinkcraft.textFieldBind", "selected text box no longer exists"))?;
+        if !matches!(shape.kind, ShapeKind::Shape | ShapeKind::Connector { .. }) {
+            return Err(bad("thinkcraft.textFieldBind", "linked fields require a text box or text shape"));
+        }
+        let body = shape.text.as_mut().ok_or_else(|| bad("thinkcraft.textFieldBind", "selected shape has no text"))?;
+        let mut record = shape
+            .tags
+            .iter()
+            .find(|(name, _)| name == THINKCRAFT_TEXT_LINK_TAG)
+            .map(|(_, raw)| {
+                serde_json::from_str::<Value>(raw).map_err(|error| bad("thinkcraft.textFieldBind", &format!("saved text link is invalid: {error}")))
+            })
+            .transpose()?
+            .unwrap_or_else(|| json!({"schemaVersion":1,"bindings":[]}));
+        let bindings = record
+            .get_mut("bindings")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| bad("thinkcraft.textFieldBind", "saved text link bindings are invalid"))?;
+        if bindings.iter().any(|entry| entry["fieldId"].as_str() == Some(field_id.as_str())) {
+            return Err(bad("thinkcraft.textFieldBind", "field ID is already used in this text box"));
+        }
+        let at = deckcraft_model::edit::delete(body, start, end);
+        let props = deckcraft_model::edit::props_at(body, at);
+        let field_body = TextBody {
+            paragraphs: vec![deckcraft_model::text::Paragraph {
+                runs: vec![Run { text: value.clone(), props, kind: RunKind::Field { field: field_id.clone() } }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let caret = deckcraft_model::edit::insert_body(body, at, &field_body);
+        bindings.push(json!({"fieldId":field_id,"lastValue":value,"literalOverride":false,"candidateValue":Value::Null,"binding":binding}));
+        shape.tags.retain(|(name, _)| name != THINKCRAFT_TEXT_LINK_TAG);
+        shape.tags.push((
+            THINKCRAFT_TEXT_LINK_TAG.into(),
+            serde_json::to_string(&record).map_err(|error| bad("thinkcraft.textFieldBind", &error.to_string()))?,
+        ));
+        selection.shapes = vec![id];
+        selection.text = Some(TextSel { shape: id, anchor: caret, caret, ..Default::default() });
+        selection.cells = None;
+        Ok(())
+    })?;
+    Ok(json!({"id":id.0,"fieldId":field_id}))
+}
+
+pub(super) fn thinkcraft_text_field_refresh(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = p.get("id").and_then(Value::as_u64).ok_or_else(|| bad("thinkcraft.textFieldRefresh", "missing shape id"))? as u32;
+    let updates = p.get("updates").and_then(Value::as_array).ok_or_else(|| bad("thinkcraft.textFieldRefresh", "missing field updates"))?;
+    let mut values = std::collections::HashMap::new();
+    let mut links = std::collections::HashMap::new();
+    for item in updates {
+        let field = item
+            .get("fieldId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| bad("thinkcraft.textFieldRefresh", "an update has no field ID"))?;
+        let value =
+            item.get("value").and_then(Value::as_str).ok_or_else(|| bad("thinkcraft.textFieldRefresh", "an updated field value is not text"))?;
+        if values.insert(field.to_owned(), value.to_owned()).is_some() {
+            return Err(bad("thinkcraft.textFieldRefresh", "duplicate field update"));
+        }
+        let link = item
+            .get("link")
+            .cloned()
+            .filter(Value::is_object)
+            .ok_or_else(|| bad("thinkcraft.textFieldRefresh", "an updated field has no source metadata"))?;
+        links.insert(field.to_owned(), link);
+    }
+    s.edit(|doc, selection| {
+        let slide = doc.slides.get_mut(selection.slide).ok_or_else(|| bad("thinkcraft.textFieldRefresh", "no active slide"))?;
+        let shape = deckcraft_model::find_shape_mut(&mut std::sync::Arc::make_mut(slide).shapes, deckcraft_model::ShapeId(id))
+            .ok_or_else(|| bad("thinkcraft.textFieldRefresh", "linked text box no longer exists"))?;
+        apply_text_field_values(shape, &values, &links, "thinkcraft.textFieldRefresh")
+    })?;
+    Ok(json!({"id":id,"updated":values.len()}))
+}
+
+pub(super) fn thinkcraft_text_field_reset(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = p.get("id").and_then(Value::as_u64).ok_or_else(|| bad("thinkcraft.textFieldReset", "missing shape id"))? as u32;
+    let field_id =
+        str_param(p, "fieldId").filter(|field| !field.is_empty()).ok_or_else(|| bad("thinkcraft.textFieldReset", "missing field ID"))?.to_owned();
+    s.edit(|doc, _| {
+        let shape = doc
+            .slides
+            .iter_mut()
+            .find_map(|slide| deckcraft_model::find_shape_mut(&mut std::sync::Arc::make_mut(slide).shapes, deckcraft_model::ShapeId(id)))
+            .ok_or_else(|| bad("thinkcraft.textFieldReset", "linked text box no longer exists"))?;
+        let (_, raw) = shape
+            .tags
+            .iter_mut()
+            .find(|(name, _)| name == THINKCRAFT_TEXT_LINK_TAG)
+            .ok_or_else(|| bad("thinkcraft.textFieldReset", "text box has no saved workbook link"))?;
+        let mut record: Value =
+            serde_json::from_str(raw).map_err(|error| bad("thinkcraft.textFieldReset", &format!("saved text link is invalid: {error}")))?;
+        let binding = record
+            .get_mut("bindings")
+            .and_then(Value::as_array_mut)
+            .and_then(|bindings| bindings.iter_mut().find(|binding| binding["fieldId"].as_str() == Some(field_id.as_str())))
+            .ok_or_else(|| bad("thinkcraft.textFieldReset", "field binding was not found"))?;
+        if binding["literalOverride"] != true || binding["needsReview"] == true {
+            return Err(bad("thinkcraft.textFieldReset", "field has no safe current source value to restore"));
+        }
+        let candidate = binding["candidateValue"]
+            .as_str()
+            .ok_or_else(|| bad("thinkcraft.textFieldReset", "field has no current source value to restore"))?
+            .to_owned();
+        let body = shape.text.as_mut().ok_or_else(|| bad("thinkcraft.textFieldReset", "linked text box has no text"))?;
+        let run = body
+            .paragraphs
+            .iter_mut()
+            .flat_map(|paragraph| paragraph.runs.iter_mut())
+            .find(|run| matches!(&run.kind, RunKind::Field { field } if field == &field_id))
+            .ok_or_else(|| bad("thinkcraft.textFieldReset", "linked field marker was removed; repair it before resetting"))?;
+        run.text = candidate.clone();
+        binding["lastValue"] = json!(candidate);
+        binding["literalOverride"] = json!(false);
+        binding["candidateValue"] = Value::Null;
+        binding["needsReview"] = Value::Null;
+        *raw = serde_json::to_string(&record).map_err(|error| bad("thinkcraft.textFieldReset", &error.to_string()))?;
+        Ok(())
+    })?;
+    Ok(json!({"id":id,"fieldId":field_id}))
+}
+
+/// Shared mutation helper for standalone text refresh and chart+text atomic batch refreshes.
+pub(super) fn apply_text_field_values(
+    shape: &mut deckcraft_model::Shape,
+    values: &std::collections::HashMap<String, String>,
+    links: &std::collections::HashMap<String, Value>,
+    cmd: &str,
+) -> Result<()> {
+    let (_, raw) =
+        shape.tags.iter_mut().find(|(name, _)| name == THINKCRAFT_TEXT_LINK_TAG).ok_or_else(|| bad(cmd, "text box has no saved workbook link"))?;
+    let mut record: Value = serde_json::from_str(raw).map_err(|error| bad(cmd, &format!("saved text link is invalid: {error}")))?;
+    let bindings = record.get_mut("bindings").and_then(Value::as_array_mut).ok_or_else(|| bad(cmd, "saved text link bindings are invalid"))?;
+    let body = shape.text.as_mut().ok_or_else(|| bad(cmd, "linked text box has no text"))?;
+    for binding in bindings.iter_mut() {
+        let Some(field_id) = binding.get("fieldId").and_then(Value::as_str).map(str::to_owned) else { continue };
+        let Some(candidate) = values.get(&field_id) else { continue };
+        if let Some(link) = links.get(&field_id) {
+            binding["binding"] = link.clone();
+        }
+        let mut found = false;
+        for run in body.paragraphs.iter_mut().flat_map(|paragraph| paragraph.runs.iter_mut()) {
+            if matches!(&run.kind, RunKind::Field { field } if field == &field_id) {
+                found = true;
+                if run.text == binding["lastValue"].as_str().unwrap_or_default() {
+                    run.text = candidate.clone();
+                    binding["lastValue"] = json!(candidate);
+                    binding["literalOverride"] = json!(false);
+                    binding["candidateValue"] = Value::Null;
+                    binding["needsReview"] = Value::Null;
+                } else {
+                    binding["literalOverride"] = json!(true);
+                    binding["candidateValue"] = json!(candidate);
+                }
+                break;
+            }
+        }
+        if !found {
+            binding["needsReview"] = json!(true);
+            binding["candidateValue"] = json!(candidate);
+        }
+    }
+    *raw = serde_json::to_string(&record).map_err(|error| bad(cmd, &error.to_string()))?;
+    Ok(())
+}
 
 pub(super) fn word_art(s: &mut Session, p: &Value) -> Result<Value> {
     let text = str_param(p, "text").unwrap_or("Your text here");

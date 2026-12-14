@@ -7002,6 +7002,571 @@ fn chart_of(s: &Session, id: u64) -> deckcraft_model::Chart {
     }
 }
 
+#[test]
+fn thinkcraft_chart_element_edit_saves_styles_and_local_values() {
+    use deckcraft_model::chart::ChartElement;
+
+    let mut s = session();
+    let id = s
+        .execute(
+            "insert.chart",
+            &json!({
+                "type": "column", "categories": ["East", "West"], "series": [{"name": "Sales", "values": [10, 12]}]
+            }),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let point = ChartElement::Point { series: 0, point: 1 };
+    let label = ChartElement::DataLabel { series: 0, point: 1 };
+    s.execute("chart.elementStyle", &json!({"id": id, "element": point, "style": {"color": "#1D76AF"}})).unwrap();
+    s.execute(
+        "chart.elementStyle",
+        &json!({
+            "id": id, "element": label, "style": {"font": "Carlito", "size": 14, "bold": true, "offset": [6, -8]}
+        }),
+    )
+    .unwrap();
+    s.execute("chart.elementValue", &json!({"id": id, "element": point, "value": 29})).unwrap();
+    assert_eq!(chart_of(&s, id).series[0].values, [Some(10.0), Some(29.0)]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(chart_of(&s, id).series[0].values, [Some(10.0), Some(12.0)]);
+    s.execute("edit.redo", &json!({})).unwrap();
+
+    let edited = chart_of(&s, id);
+    for format in ["deckcraft", "pptx"] {
+        let bytes = cmd::file::save_bytes(&s.doc().unwrap().doc, format).unwrap();
+        let mut reopened = Session::new();
+        reopened.execute("file.openBytes", &json!({"name": format!("chart-edits.{format}"), "data": cmd::base64_encode(&bytes)})).unwrap();
+        let restored = chart_of(&reopened, id);
+        assert_eq!(restored.series[0].values, edited.series[0].values);
+        assert_eq!(restored.element_styles, edited.element_styles);
+        assert_eq!(reopened.doc().unwrap().shapes().len(), s.doc().unwrap().shapes().len());
+    }
+}
+
+#[test]
+fn thinkcraft_chart_element_edit_protects_workbook_values_and_tracks_rows() {
+    use deckcraft_model::chart::ChartElement;
+
+    let mut s = session();
+    let id = s.execute("insert.chart", &json!({"type": "column"})).unwrap()["id"].as_u64().unwrap();
+    s.execute(
+        "chart.data",
+        &json!({
+            "id": id, "categories": ["East", "West"], "series": [{"name": "Sales", "values": [10, 12]}],
+            "offlinevizLink": {"categoryKeys": ["east", "west"], "seriesKeys": ["sales"]}
+        }),
+    )
+    .unwrap();
+    let point = ChartElement::Point { series: 0, point: 1 };
+    assert!(s.execute("chart.elementValue", &json!({"id": id, "element": point, "value": 99})).is_err());
+    assert_eq!(chart_of(&s, id).series[0].values, [Some(10.0), Some(12.0)]);
+    s.execute("chart.elementStyle", &json!({"id": id, "element": point, "style": {"color": "#1D76AF"}})).unwrap();
+    let style = chart_of(&s, id).element_style(point).unwrap().clone();
+    s.execute(
+        "chart.dataBatch",
+        &json!({"updates": [{
+            "id": id, "categories": ["West renamed", "East"], "series": [{"name": "Revenue", "values": [20, 11]}],
+            "offlinevizLink": {"categoryKeys": ["west", "east"], "seriesKeys": ["sales"]}
+        }]}),
+    )
+    .unwrap();
+    let updated = chart_of(&s, id);
+    assert!(updated.element_style(point).is_none());
+    assert_eq!(updated.element_style(ChartElement::Point { series: 0, point: 0 }), Some(&style));
+}
+
+#[test]
+fn thinkcraft_chart_annotations_refresh_and_round_trip() {
+    use deckcraft_model::chart::ChartAnnotation;
+
+    let mut s = session();
+    let id = s.execute("insert.chart", &json!({"type": "column"})).unwrap()["id"].as_u64().unwrap();
+    s.execute(
+        "chart.data",
+        &json!({
+            "id": id, "categories": ["2024", "2025", "2026"], "series": [{"name": "Sales", "values": [100, 110, 121]}],
+            "offlinevizLink": {"categoryKeys": ["y1", "y2", "y3"], "seriesKeys": ["sales"]}
+        }),
+    )
+    .unwrap();
+    let from = json!({"series": "Sales", "category": "2024"});
+    let to = json!({"series": "Sales", "category": "2026"});
+    let marks = json!([
+        {"kind": "valueLine", "value": 121, "label": "Target", "anchor": to},
+        {"kind": "difference", "from": from, "to": to},
+        {"kind": "cagr", "from": from, "to": to, "years": 2}
+    ]);
+    let set = |s: &mut Session, axis_break: Value| {
+        s.execute("chart.annotations", &json!({"id": id, "annotations": {"axisBreak": axis_break, "marks": marks}}))
+    };
+    assert!(set(&mut s, json!({"kind": "skip", "from": 90, "to": 20})).is_err());
+    assert!(chart_of(&s, id).annotations.is_empty());
+    set(&mut s, json!({"kind": "trim", "minimum": 80})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(chart_of(&s, id).annotations.is_empty());
+    set(&mut s, json!({"kind": "skip", "from": 20, "to": 80})).unwrap();
+    s.execute(
+        "chart.dataBatch",
+        &json!({"updates": [{
+            "id": id, "categories": ["FY 26", "FY 24", "FY 25"], "series": [{"name": "Revenue", "values": [144, 100, 110]}],
+            "offlinevizLink": {"categoryKeys": ["y3", "y1", "y2"], "seriesKeys": ["sales"]}
+        }]}),
+    )
+    .unwrap();
+    let chart = chart_of(&s, id);
+    let ChartAnnotation::Cagr { from, to, years } = &chart.annotations.marks[2] else { panic!("missing CAGR") };
+    assert_eq!((&*from.series, &*from.category, &*to.category), ("Revenue", "FY 24", "FY 26"));
+    let ChartAnnotation::ValueLine { anchor: Some(anchor), .. } = &chart.annotations.marks[0] else { panic!("missing value line anchor") };
+    assert_eq!(anchor, to);
+    assert_eq!(chart.annotation_point(anchor).unwrap().2, 144.0);
+    let growth = ChartAnnotation::annual_growth(chart.annotation_point(from).unwrap().2, chart.annotation_point(to).unwrap().2, *years).unwrap();
+    assert!((growth - 0.20).abs() < 1e-9);
+    for format in ["deckcraft", "pptx"] {
+        let bytes = cmd::file::save_bytes(&s.doc().unwrap().doc, format).unwrap();
+        let mut reopened = Session::new();
+        reopened.execute("file.openBytes", &json!({"name": format!("annotations.{format}"), "data": cmd::base64_encode(&bytes)})).unwrap();
+        assert_eq!(chart_of(&reopened, id).annotations, chart.annotations, "{format}");
+        assert_eq!(reopened.doc().unwrap().shapes().len(), s.doc().unwrap().shapes().len(), "{format}");
+    }
+}
+
+#[test]
+fn linked_chart_batch_updates_across_slides_as_one_atomic_undo_step() {
+    let mut s = session();
+    let first =
+        s.execute("insert.chart", &json!({"categories": ["Q1"], "series": [{"name": "Revenue", "values": [10]}]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("slide.new", &json!({"layout": "blank"})).unwrap();
+    let second =
+        s.execute("insert.chart", &json!({"categories": ["Q1"], "series": [{"name": "Revenue", "values": [20]}]})).unwrap()["id"].as_u64().unwrap();
+    let undo_depth = s.doc().unwrap().history.undo.len();
+
+    s.execute(
+        "chart.dataBatch",
+        &json!({"updates": [
+            {"id": first, "categories": ["Q2", "Q1"], "series": [{"name": "Revenue", "values": [22, 11]}], "offlinevizLink": {"revision": "new"}},
+            {"id": second, "categories": ["Q2", "Q1"], "series": [{"name": "Revenue", "values": [44, 33]}], "offlinevizLink": {"revision": "new"}}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_depth + 1, "the presentation-wide replacement is one undo operation");
+    assert_eq!(chart_any_slide(&s, first).categories, ["Q2", "Q1"]);
+    assert_eq!(chart_any_slide(&s, second).series[0].values, [Some(44.0), Some(33.0)]);
+    assert!(s.doc().unwrap().doc.slides.iter().flat_map(|slide| &slide.shapes).any(
+        |shape| shape.id.0 == first as u32 && shape.tags.iter().any(|(key, value)| key == "thinkcraft.workbookLink.v1" && value.contains("new"))
+    ));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(chart_any_slide(&s, first).categories, ["Q1"]);
+    assert_eq!(chart_any_slide(&s, first).series[0].values, [Some(10.0)]);
+    assert_eq!(chart_any_slide(&s, second).series[0].values, [Some(20.0)]);
+}
+
+fn chart_any_slide(s: &Session, id: u64) -> deckcraft_model::Chart {
+    let shape = s.doc().unwrap().doc.slides.iter().flat_map(|slide| &slide.shapes).find(|shape| shape.id.0 == id as u32).unwrap();
+    let deckcraft_model::ShapeKind::Chart(chart) = &shape.kind else { panic!("not a chart") };
+    (**chart).clone()
+}
+
+#[test]
+fn linked_chart_batch_rejects_invalid_target_without_mutating_any_chart() {
+    let mut s = session();
+    let chart =
+        s.execute("insert.chart", &json!({"categories": ["Q1"], "series": [{"name": "Revenue", "values": [10]}]})).unwrap()["id"].as_u64().unwrap();
+    let shape = s.execute("shape.insert", &json!({"preset": "rect", "rect": [10, 10, 10, 10]})).unwrap()["id"].as_u64().unwrap();
+    let before = chart_of(&s, chart);
+    let undo_depth = s.doc().unwrap().history.undo.len();
+
+    let result = s.execute(
+        "chart.dataBatch",
+        &json!({"updates": [
+            {"id": chart, "categories": ["Q2"], "series": [{"name": "Revenue", "values": [99]}]},
+            {"id": shape, "categories": ["Q2"], "series": [{"name": "Revenue", "values": [88]}]}
+        ]}),
+    );
+    assert!(result.is_err());
+    assert_eq!(chart_of(&s, chart), before, "a rejected batch preserves earlier valid targets");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_depth, "a rejected batch creates no undo entry");
+}
+
+#[test]
+fn percent_stacked_area_preserves_values_and_rejects_invalid_refreshes_atomically() {
+    let mut s = session();
+    let id = s
+        .execute(
+            "insert.chart",
+            &json!({"type":"area","categories":["A","B"],"series":[
+                {"name":"North","values":[2,0]}, {"name":"South","values":[3,0]}
+            ]}),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    s.execute("chart.type", &json!({"id":id,"type":"percentArea"})).unwrap();
+    let original = chart_of(&s, id);
+    assert_eq!(original.kind, deckcraft_model::chart::ChartType::PercentArea);
+    assert_eq!(original.axis_scale(false, 5), Some((0.0, 1.0, 0.2)));
+    assert_eq!(original.series[0].values, [Some(2.0), Some(0.0)], "raw data is not normalized in the model");
+
+    for invalid_values in [vec![Some(2.0), None], vec![Some(2.0), Some(-1.0)]] {
+        let update = json!({"id":id,"categories":["A","B"],"series":[
+            {"name":"North","values": invalid_values}, {"name":"South","values":[3,0]}
+        ]});
+        assert!(s.execute("chart.data", &update).is_err());
+        assert_eq!(chart_of(&s, id), original, "a rejected refresh preserves the whole chart");
+    }
+
+    let undone = s.doc().unwrap().history.undo.len();
+    assert!(
+        s.execute(
+            "chart.dataBatch",
+            &json!({"updates":[{"id":id,"series":[
+                {"name":"North","values":[2,null]}, {"name":"South","values":[3,0]}
+            ]}]}),
+        )
+        .is_err()
+    );
+    assert_eq!(chart_of(&s, id), original);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undone, "a rejected batch creates no undo entry");
+}
+
+#[test]
+fn mekko_chart_roles_validate_and_width_refreshes_are_atomic() {
+    let mut s = session();
+    let percent_id = s
+        .execute(
+            "insert.chart",
+            &json!({
+                "type":"percentMekko", "categories":["Enterprise","Mid-market"],
+                "series":[{"name":"Company","values":[60,30]},{"name":"Competitor","values":[40,30]}]
+            }),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let percent = chart_of(&s, percent_id);
+    assert_eq!(percent.kind, deckcraft_model::chart::ChartType::PercentMekko);
+    assert_eq!(percent.category_widths, Vec::<f64>::new(), "percentage widths default to category totals");
+
+    let invalid = json!({"id":percent_id,"categories":["Enterprise","Mid-market"],"series":[
+        {"name":"Company","values":[60,0]}, {"name":"Competitor","values":[40,0]}
+    ]});
+    assert!(s.execute("chart.data", &invalid).is_err());
+    assert_eq!(chart_of(&s, percent_id), percent, "zero-total refresh must retain the last good chart");
+
+    assert!(
+        s.execute(
+            "insert.chart",
+            &json!({
+                "type":"barMekko", "categories":["A"], "series":[{"name":"Value","values":[5]}]
+            })
+        )
+        .is_err(),
+        "absolute-height bar Mekko needs an explicit width role"
+    );
+    let bar_id = s
+        .execute(
+            "insert.chart",
+            &json!({
+                "type":"barMekko", "categories":["A","B"], "categoryWidths":[2,3],
+                "series":[{"name":"Company","values":[2,3]},{"name":"Competitor","values":[3,1]}]
+            }),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(chart_of(&s, bar_id).category_widths, [2.0, 3.0]);
+    let before = chart_of(&s, bar_id);
+    assert!(
+        s.execute(
+            "chart.data",
+            &json!({"id":bar_id,"categories":["A","B"],"series":[
+                {"name":"Company","values":[2,3]},{"name":"Competitor","values":[3,1]}
+            ]})
+        )
+        .is_err(),
+        "a Bar Mekko refresh cannot reuse stale widths"
+    );
+    assert_eq!(chart_of(&s, bar_id), before);
+    assert!(s.execute("chart.data", &json!({"id":bar_id,"categoryWidths":[2,0]})).is_err());
+    assert_eq!(chart_of(&s, bar_id), before, "invalid candidate widths cannot mutate prior values");
+}
+
+#[test]
+fn scatter_and_bubble_data_edits_store_mapped_coordinates_and_undo_together() {
+    let mut s = session();
+    let id = s.execute("insert.chart", &json!({"type":"bubble"})).unwrap()["id"].as_u64().unwrap();
+    let before = chart_of(&s, id);
+    assert!(
+        s.execute(
+            "chart.data",
+            &json!({"id":id,"categories":["A","B"],"series":[{"name":"North","xValues":[2.0],"values":[12.0,8.0],"sizes":[1.0,2.0]}]})
+        )
+        .is_err()
+    );
+    assert!(
+        s.execute(
+            "chart.data",
+            &json!({"id":id,"categories":["A","B"],"series":[{"name":"North","xValues":[2.0,3.0],"values":[12.0,8.0],"sizes":[1.0,-1.0]}]})
+        )
+        .is_err()
+    );
+    assert_eq!(chart_of(&s, id), before, "invalid mapped roles leave the prior chart intact");
+    s.execute(
+        "chart.data",
+        &json!({
+            "id":id,
+            "categories":["A","B"],
+            "series":[{"name":"North","xValues":[2.0,3.0],"values":[12.0,null],"sizes":[0.0,null]}]
+        }),
+    )
+    .unwrap();
+    let chart = chart_of(&s, id);
+    assert_eq!(chart.series[0].x_values, [Some(2.0), Some(3.0)]);
+    assert_eq!(chart.series[0].values, [Some(12.0), None]);
+    assert_eq!(chart.series[0].sizes, [Some(0.0), None]);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let undone = chart_of(&s, id);
+    assert_eq!(undone, before, "one undo restores all chart data roles");
+}
+
+#[test]
+fn linked_refresh_matches_series_and_point_appearance_by_unique_source_labels() {
+    let mut s = session();
+    let chart = s
+        .execute(
+            "insert.chart",
+            &json!({"categories":["Q1","Q2"],"series":[
+                {"name":"Revenue","values":[10,20]}, {"name":"Costs","values":[4,8]}
+            ]}),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    s.edit(|doc, _| {
+        let shapes = &mut std::sync::Arc::make_mut(&mut doc.slides[0]).shapes;
+        let shape = shapes.iter_mut().find(|shape| shape.id.0 == chart as u32).unwrap();
+        let deckcraft_model::ShapeKind::Chart(chart) = &mut shape.kind else { panic!("not a chart") };
+        chart.series[0].number_format = Some("$0.00".into());
+        chart.series[0].point_fills =
+            vec![(0, deckcraft_model::Fill::solid(deckcraft_model::ColorRef::scheme(deckcraft_color::SchemeSlot::Accent2)))];
+        chart.series[1].number_format = Some("0.0%".into());
+        Ok(())
+    })
+    .unwrap();
+
+    s.execute(
+        "chart.dataBatch",
+        &json!({"updates":[{"id":chart,"categories":["Q2","Q1"],"series":[
+            {"name":"Costs","values":[9,5]}, {"name":"Revenue","values":[24,12]}
+        ]}]}),
+    )
+    .unwrap();
+    let updated = chart_of(&s, chart);
+    assert_eq!(updated.series[0].name, "Costs");
+    assert_eq!(updated.series[0].number_format.as_deref(), Some("0.0%"));
+    assert_eq!(updated.series[1].name, "Revenue");
+    assert_eq!(updated.series[1].number_format.as_deref(), Some("$0.00"));
+    assert_eq!(updated.series[1].point_fills[0].0, 1, "point appearance follows the stable Q1 category label");
+}
+
+#[test]
+fn linked_refresh_uses_stable_ids_for_renamed_reordered_series_and_points() {
+    let mut s = session();
+    let id = s
+        .execute(
+            "insert.chart",
+            &json!({"categories":["Q1","Q2"],"series":[
+                {"name":"Revenue","values":[10,20]}, {"name":"Costs","values":[4,8]}
+            ]}),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    s.execute(
+        "chart.data",
+        &json!({
+            "id":id,
+            "offlinevizLink":{"categoryKeys":["q1","q2"],"seriesKeys":["sales","cost"]}
+        }),
+    )
+    .unwrap();
+    s.edit(|doc, _| {
+        let shapes = &mut std::sync::Arc::make_mut(&mut doc.slides[0]).shapes;
+        let shape = shapes.iter_mut().find(|shape| shape.id.0 == id as u32).unwrap();
+        let deckcraft_model::ShapeKind::Chart(chart) = &mut shape.kind else { panic!("not a chart") };
+        chart.series[0].number_format = Some("$0.00".into());
+        chart.series[0].point_fills =
+            vec![(0, deckcraft_model::Fill::solid(deckcraft_model::ColorRef::scheme(deckcraft_color::SchemeSlot::Accent2)))];
+        chart.series[1].number_format = Some("0.0%".into());
+        Ok(())
+    })
+    .unwrap();
+
+    s.execute(
+        "chart.data",
+        &json!({
+            "id":id,
+            "categories":["Quarter 2","Quarter 1"],
+            "series":[{"name":"Operating Costs","values":[9,5]}, {"name":"Net Sales","values":[24,12]}],
+            "offlinevizLink":{"categoryKeys":["q2","q1"],"seriesKeys":["cost","sales"]}
+        }),
+    )
+    .unwrap();
+    let updated = chart_of(&s, id);
+    assert_eq!(updated.series[0].name, "Operating Costs");
+    assert_eq!(updated.series[0].number_format.as_deref(), Some("0.0%"));
+    assert_eq!(updated.series[1].name, "Net Sales");
+    assert_eq!(updated.series[1].number_format.as_deref(), Some("$0.00"));
+    assert_eq!(updated.series[1].point_fills[0].0, 1, "the point override follows q1 across its rename and move");
+}
+
+#[test]
+fn thinkcraft_inline_text_binding_keeps_surrounding_text_and_preserves_literal_edits_on_refresh() {
+    let mut s = session();
+    let id = s.execute("insert.textBox", &json!({"text":"Revenue: 10.0. End."})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.edit", &json!({"id":id})).unwrap();
+    s.execute("text.select", &json!({"anchor":[0,9],"caret":[0,13]})).unwrap();
+    s.execute("thinkcraft.textFieldBind", &json!({
+        "id":id,"fieldId":"tc-field-1","value":"10.0",
+        "binding":{"canonicalPath":"C:\\Data\\week.xlsx","workbookIdentity":"C:\\Data\\week.xlsx","fileName":"week.xlsx","sheet":"Summary","range":"B4","revision":"sha256:old"}
+    })).unwrap();
+    let shape_id = deckcraft_model::ShapeId(id as u32);
+    let shape = s.doc().unwrap().shape(shape_id).unwrap();
+    assert_eq!(shape.text.as_ref().unwrap().text(), "Revenue: 10.0. End.");
+    assert!(
+        shape.text.as_ref().unwrap().paragraphs[0]
+            .runs
+            .iter()
+            .any(|run| matches!(&run.kind, deckcraft_model::text::RunKind::Field { field } if field == "tc-field-1"))
+    );
+    assert!(shape.tags.iter().any(|(name, raw)| name == "thinkcraft.textLink.v1" && raw.contains("tc-field-1")));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let undone = s.doc().unwrap().shape(shape_id).unwrap();
+    assert_eq!(undone.text.as_ref().unwrap().text(), "Revenue: 10.0. End.");
+    assert!(!undone.tags.iter().any(|(name, _)| name == "thinkcraft.textLink.v1"));
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("thinkcraft.textFieldRefresh", &json!({"id":id,"updates":[{
+        "fieldId":"tc-field-1","value":"12.5",
+        "link":{"canonicalPath":"C:\\Data\\week.xlsx","workbookIdentity":"C:\\Data\\week.xlsx","fileName":"week.xlsx","sheet":"Summary","range":"B4","revision":"sha256:new"}
+    }]})).unwrap();
+    assert_eq!(s.doc().unwrap().shape(shape_id).unwrap().text.as_ref().unwrap().text(), "Revenue: 12.5. End.");
+
+    s.execute("text.edit", &json!({"id":id})).unwrap();
+    s.execute("text.select", &json!({"anchor":[0,9],"caret":[0,13]})).unwrap();
+    s.execute("text.insert", &json!({"text":"about 13"})).unwrap();
+    s.execute("thinkcraft.textFieldRefresh", &json!({"id":id,"updates":[{
+        "fieldId":"tc-field-1","value":"15.0",
+        "link":{"canonicalPath":"C:\\Data\\week.xlsx","workbookIdentity":"C:\\Data\\week.xlsx","fileName":"week.xlsx","sheet":"Summary","range":"B4","revision":"sha256:last"}
+    }]})).unwrap();
+    let kept = s.doc().unwrap().shape(shape_id).unwrap();
+    assert_eq!(kept.text.as_ref().unwrap().text(), "Revenue: about 13. End.");
+    let link: serde_json::Value = serde_json::from_str(&kept.tags.iter().find(|(name, _)| name == "thinkcraft.textLink.v1").unwrap().1).unwrap();
+    assert_eq!(link["bindings"][0]["candidateValue"], "15.0");
+    assert_eq!(link["bindings"][0]["needsReview"], true);
+}
+
+#[test]
+fn thinkcraft_inline_text_reset_uses_latest_candidate_and_is_undoable() {
+    let mut s = session();
+    let id = s.execute("insert.textBox", &json!({"text":"Revenue: 10"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.edit", &json!({"id":id})).unwrap();
+    s.execute("text.select", &json!({"anchor":[0,9],"caret":[0,11]})).unwrap();
+    s.execute(
+        "thinkcraft.textFieldBind",
+        &json!({
+            "id":id,"fieldId":"tc-reset-1","value":"10",
+            "binding":{"canonicalPath":"C:\\Data\\week.xlsx","workbookIdentity":"week-id","sheet":"Summary","range":"B4","revision":"old"}
+        }),
+    )
+    .unwrap();
+    s.edit(|doc, _| {
+        let shape = doc
+            .slides
+            .iter_mut()
+            .find_map(|slide| deckcraft_model::find_shape_mut(&mut std::sync::Arc::make_mut(slide).shapes, deckcraft_model::ShapeId(id as u32)))
+            .unwrap();
+        let run = shape
+            .text
+            .as_mut()
+            .unwrap()
+            .paragraphs
+            .iter_mut()
+            .flat_map(|paragraph| paragraph.runs.iter_mut())
+            .find(|run| matches!(&run.kind, deckcraft_model::text::RunKind::Field { field } if field == "tc-reset-1"))
+            .unwrap();
+        run.text = "about 13".into();
+        Ok(())
+    })
+    .unwrap();
+    s.execute(
+        "thinkcraft.textFieldRefresh",
+        &json!({"id":id,"updates":[{
+            "fieldId":"tc-reset-1","value":"15",
+            "link":{"canonicalPath":"C:\\Data\\week.xlsx","workbookIdentity":"week-id","sheet":"Summary","range":"B4","revision":"new"}
+        }]}),
+    )
+    .unwrap();
+
+    s.execute("thinkcraft.textFieldReset", &json!({"id":id,"fieldId":"tc-reset-1"})).unwrap();
+    let shape_id = deckcraft_model::ShapeId(id as u32);
+    let shape = s.doc().unwrap().shape(shape_id).unwrap();
+    assert_eq!(shape.text.as_ref().unwrap().text(), "Revenue: 15");
+    let record: serde_json::Value = serde_json::from_str(&shape.tags.iter().find(|(name, _)| name == "thinkcraft.textLink.v1").unwrap().1).unwrap();
+    assert_eq!(record["bindings"][0]["lastValue"], "15");
+    assert_eq!(record["bindings"][0]["literalOverride"], false);
+    assert!(record["bindings"][0]["candidateValue"].is_null());
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let undone = s.doc().unwrap().shape(shape_id).unwrap();
+    assert_eq!(undone.text.as_ref().unwrap().text(), "Revenue: about 13");
+    let record: serde_json::Value = serde_json::from_str(&undone.tags.iter().find(|(name, _)| name == "thinkcraft.textLink.v1").unwrap().1).unwrap();
+    assert_eq!(record["bindings"][0]["literalOverride"], true);
+    assert_eq!(record["bindings"][0]["candidateValue"], "15");
+}
+
+#[test]
+fn chart_and_inline_text_workbook_batch_is_atomic_and_undoable() {
+    let mut s = session();
+    let chart_id = s.execute("insert.chart", &json!({"type":"column"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("chart.data", &json!({"id":chart_id,"categories":["Q1"],"series":[{"name":"Revenue","values":[10.0]}]})).unwrap();
+    let text_id = s.execute("insert.textBox", &json!({"text":"Revenue: 10"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.edit", &json!({"id":text_id})).unwrap();
+    s.execute("text.select", &json!({"anchor":[0,9],"caret":[0,11]})).unwrap();
+    s.execute(
+        "thinkcraft.textFieldBind",
+        &json!({
+            "id":text_id,"fieldId":"tc-batch-1","value":"10",
+            "binding":{"canonicalPath":"C:\\Data\\week.xlsx","workbookIdentity":"week-id","sheet":"Summary","range":"B4","revision":"old"}
+        }),
+    )
+    .unwrap();
+
+    let batch = json!({
+        "updates":[{"id":chart_id,"categories":["Q1"],"series":[{"name":"Revenue","values":[12.0]}],
+            "offlinevizLink":{"canonicalPath":"C:\\Data\\week.xlsx","workbookIdentity":"week-id","revision":"new"}}],
+        "textUpdates":[{"id":text_id,"updates":[{"fieldId":"tc-batch-1","value":"12",
+            "link":{"canonicalPath":"C:\\Data\\week.xlsx","workbookIdentity":"week-id","sheet":"Summary","range":"B4","revision":"new"}}]}]
+    });
+    let invalid = json!({
+        "updates":batch["updates"],
+        "textUpdates":[{"id":999999,"updates":batch["textUpdates"][0]["updates"]}]
+    });
+    assert!(s.execute("chart.dataBatch", &invalid).is_err());
+    assert_eq!(chart_of(&s, chart_id).series[0].values, vec![Some(10.0)], "bad text target rolls back the chart update");
+    assert_eq!(s.doc().unwrap().shape(deckcraft_model::ShapeId(text_id as u32)).unwrap().text.as_ref().unwrap().text(), "Revenue: 10");
+
+    s.execute("chart.dataBatch", &batch).unwrap();
+    assert_eq!(chart_of(&s, chart_id).series[0].values, vec![Some(12.0)]);
+    assert_eq!(s.doc().unwrap().shape(deckcraft_model::ShapeId(text_id as u32)).unwrap().text.as_ref().unwrap().text(), "Revenue: 12");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(chart_of(&s, chart_id).series[0].values, vec![Some(10.0)]);
+    assert_eq!(s.doc().unwrap().shape(deckcraft_model::ShapeId(text_id as u32)).unwrap().text.as_ref().unwrap().text(), "Revenue: 10");
+}
+
 /// A chart's text (title, axes, legend, labels) can be coloured: `chart.options {textColor}` sets
 /// it, `null` goes back to the default, and a colour that isn't one is refused.
 #[test]
@@ -7018,6 +7583,95 @@ fn chart_options_text_color_sets_clears_and_refuses() {
     assert_eq!(chart_of(&s, id).text_color, Some(deckcraft_model::ColorRef::scheme(deckcraft_color::SchemeSlot::Accent2)), "refused: unchanged");
     s.execute("chart.options", &json!({"id": id, "textColor": null})).unwrap();
     assert_eq!(chart_of(&s, id).text_color, None);
+}
+
+#[test]
+fn combo_chart_series_roles_set_type_and_secondary_axis_as_one_undoable_edit() {
+    let mut s = session();
+    let id = s.execute("insert.chart", &json!({"type":"column"})).unwrap()["id"].as_u64().unwrap();
+    s.execute(
+        "chart.data",
+        &json!({
+            "id": id,
+            "categories": ["Q1", "Q2"],
+            "series": [
+                {"name":"Revenue", "values":[10.0, 12.0]},
+                {"name":"Margin", "values":[0.2, 0.25]}
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute("chart.type", &json!({"id":id,"type":"combo"})).unwrap();
+
+    s.execute(
+        "chart.options",
+        &json!({"id":id,"seriesRoles":[
+            {"index":0,"kind":"column","secondaryAxis":false},
+            {"index":1,"kind":"lineMarkers","secondaryAxis":true}
+        ]}),
+    )
+    .unwrap();
+    let chart = chart_of(&s, id);
+    assert_eq!(chart.series[0].kind, Some(deckcraft_model::chart::ChartType::Column));
+    assert!(!chart.series[0].secondary_axis);
+    assert_eq!(chart.series[1].kind, Some(deckcraft_model::chart::ChartType::LineMarkers));
+    assert!(chart.series[1].secondary_axis);
+
+    let before_invalid = chart.clone();
+    let error = s
+        .execute(
+            "chart.options",
+            &json!({"id":id,"seriesRoles":[
+                {"index":1,"kind":"pie","secondaryAxis":false}
+            ]}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("combo series types"), "{error}");
+    assert_eq!(chart_of(&s, id), before_invalid, "invalid role update is atomic");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let restored = chart_of(&s, id);
+    assert_eq!(restored.kind, deckcraft_model::chart::ChartType::Combo);
+    assert!(restored.series.iter().all(|series| series.kind.is_none() && !series.secondary_axis));
+    assert_eq!(restored.series[1].values, [Some(0.2), Some(0.25)]);
+}
+
+#[test]
+fn combo_secondary_axis_number_format_applies_to_axis_and_labels_and_undoes() {
+    let mut s = session();
+    let id = s.execute("insert.chart", &json!({"type":"combo"})).unwrap()["id"].as_u64().unwrap();
+    s.execute(
+        "chart.data",
+        &json!({
+            "id": id,
+            "categories": ["Q1"],
+            "series": [
+                {"name":"Revenue", "values":[12.0]},
+                {"name":"Margin", "values":[0.256]}
+            ]
+        }),
+    )
+    .unwrap();
+    s.execute(
+        "chart.options",
+        &json!({"id":id,"seriesRoles":[
+            {"index":1,"kind":"line","secondaryAxis":true}
+        ]}),
+    )
+    .unwrap();
+    s.execute("chart.options", &json!({"id":id,"y2Format":"0.0%"})).unwrap();
+    let chart = chart_of(&s, id);
+    assert_eq!(chart.y2_format.as_deref(), Some("0.0%"));
+    assert_eq!(chart.axis_label(true, 0.256), "25.6%");
+    assert_eq!(chart.data_label(&chart.series[1], 0.256), "25.6%");
+    assert_eq!(chart.axis_label(false, 12.0), "12");
+
+    let error = s.execute("chart.options", &json!({"id":id,"y2Format":12})).unwrap_err().to_string();
+    assert!(error.contains("y2Format"), "{error}");
+    assert_eq!(chart_of(&s, id).y2_format.as_deref(), Some("0.0%"), "invalid format leaves the last valid value intact");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(chart_of(&s, id).y2_format, None);
 }
 
 /// Font Color on a selected chart colours the chart's text (it used to answer and change nothing).

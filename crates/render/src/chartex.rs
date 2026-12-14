@@ -3,21 +3,28 @@
 //! the column chart of their bins).
 
 use deckcraft_color::Rgba;
-use deckcraft_model::chart::{BoxStats, Chart, ChartType, TreeNode};
+use deckcraft_model::chart::{BoxStats, Chart, ChartElement, ChartType, TreeNode};
 use deckcraft_model::resolve::Ctx;
 use deckcraft_model::text::{Align, Anchor};
 use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
 use vello_cpu::RenderContext;
 
+use crate::chart::edit::Edit;
 use crate::chart::{label, series_color};
 use crate::color;
 
 /// Draw `c` inside `area` (the space left by the title and legend).
-pub fn draw(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64, text_col: Rgba) {
+pub fn draw(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64, text_col: Rgba, edit: Edit<'_>) {
     let Some(s) = c.series.first() else { return };
     if c.kind == ChartType::RegionMap {
         region_tiles(ctx, rctx, c, m, area, base, text_col);
         return;
+    }
+    edit.rect(ChartElement::PlotArea, area, None);
+    if let Some(fill) = edit.style(ChartElement::PlotArea).and_then(|style| style.color.as_ref()) {
+        ctx.set_transform(m);
+        ctx.set_paint(color(rctx.color(fill, None), 1.0));
+        ctx.fill_rect(&area);
     }
     let vals: Vec<f64> = s.values.iter().map(|v| v.unwrap_or(0.0).max(0.0)).collect();
     if vals.iter().all(|v| *v <= 0.0) {
@@ -26,11 +33,11 @@ pub fn draw(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rec
     let value_label = |v: f64| c.data_label(s, v);
     let labels = c.series_data_labels(s) || c.kind == ChartType::Funnel;
     match c.kind {
-        ChartType::Funnel => funnel(ctx, rctx, c, m, area, base, text_col, &vals, &value_label),
-        ChartType::Treemap if !c.category_levels.is_empty() => tree_treemap(ctx, rctx, c, m, area, base, labels.then_some(&value_label)),
-        ChartType::Treemap => treemap(ctx, rctx, c, m, area, base, &vals, labels.then_some(&value_label)),
-        _ if !c.category_levels.is_empty() => tree_sunburst(ctx, rctx, c, m, area, base),
-        _ => sunburst(ctx, rctx, c, m, area, base, &vals),
+        ChartType::Funnel => funnel(ctx, rctx, c, m, area, base, text_col, &vals, &value_label, edit),
+        ChartType::Treemap if !c.category_levels.is_empty() => tree_treemap(ctx, rctx, c, m, area, base, labels.then_some(&value_label), edit),
+        ChartType::Treemap => treemap(ctx, rctx, c, m, area, base, &vals, labels.then_some(&value_label), edit),
+        _ if !c.category_levels.is_empty() => tree_sunburst(ctx, rctx, c, m, area, base, edit),
+        _ => sunburst(ctx, rctx, c, m, area, base, &vals, edit),
     }
 }
 
@@ -47,6 +54,7 @@ fn funnel(
     text_col: Rgba,
     vals: &[f64],
     value_label: &dyn Fn(f64) -> String,
+    edit: Edit<'_>,
 ) {
     let n = vals.len().max(1);
     let gutter = c.categories.iter().map(|n| n.chars().count()).max().unwrap_or(0) as f64 * base * 0.55 + base;
@@ -59,22 +67,29 @@ fn funnel(
         let y = plot.y0 + band * i as f64;
         let r = Rect::new(cx - w / 2.0, y + band * 0.05, cx + w / 2.0, y + band * 0.95);
         ctx.set_transform(m);
-        ctx.set_paint(color(series_color(rctx, c, 0), 1.0));
+        let point = ChartElement::Point { series: 0, point: i };
+        let fill = edit.ink(rctx, ChartElement::Series { series: 0 }, series_color(rctx, c, 0));
+        ctx.set_paint(color(edit.ink(rctx, point, fill), 1.0));
         ctx.fill_rect(&r);
+        if r.area() > 0.0 {
+            edit.rect(point, r, None);
+        }
         if let Some(name) = c.categories.get(i) {
-            label(
+            edit.label(
                 ctx,
                 rctx,
                 m,
+                ChartElement::CategoryLabel { index: i },
                 name,
                 Rect::new(area.x0, y, plot.x0 - base * 0.4, y + band),
                 crate::chart::LabelStyle { size: base, align: Align::Right, anchor: Anchor::Middle, col: text_col, bold: false },
             );
         }
-        label(
+        edit.label(
             ctx,
             rctx,
             m,
+            ChartElement::DataLabel { series: 0, point: i },
             &value_label(*v),
             Rect::new(cx - 60.0, y, cx + 60.0, y + band),
             crate::chart::LabelStyle { size: base, align: Align::Center, anchor: Anchor::Middle, col: Rgba::WHITE, bold: false },
@@ -274,14 +289,17 @@ fn treemap(
     base: f64,
     vals: &[f64],
     value_label: Option<&dyn Fn(f64) -> String>,
+    edit: Edit<'_>,
 ) {
     for (i, t) in squarify(vals, area).into_iter().enumerate() {
         if t.area() <= 0.0 {
             continue;
         }
         ctx.set_transform(m);
-        ctx.set_paint(color(series_color(rctx, c, i), 1.0));
+        let point = ChartElement::Point { series: 0, point: i };
+        ctx.set_paint(color(edit.ink(rctx, point, series_color(rctx, c, i)), 1.0));
         ctx.fill_rect(&t);
+        edit.rect(point, t, None);
         ctx.set_paint(color(Rgba::WHITE, 1.0));
         ctx.set_stroke(kurbo::Stroke::new(1.5));
         ctx.stroke_path(&t.to_path(0.1));
@@ -291,10 +309,11 @@ fn treemap(
         }
         let inner = t.inset(-base * 0.3);
         if inner.width() > base && inner.height() > base {
-            label(
+            edit.label(
                 ctx,
                 rctx,
                 m,
+                ChartElement::DataLabel { series: 0, point: i },
                 &text,
                 inner,
                 crate::chart::LabelStyle { size: base, align: Align::Left, anchor: Anchor::Top, col: Rgba::WHITE, bold: false },
@@ -304,7 +323,7 @@ fn treemap(
 }
 
 /// One ring of the innermost level, with the centre left open.
-fn sunburst(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64, vals: &[f64]) {
+fn sunburst(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64, vals: &[f64], edit: Edit<'_>) {
     let total: f64 = vals.iter().sum();
     let r = area.width().min(area.height()) / 2.0 * 0.95;
     let hole = r * 0.35;
@@ -324,8 +343,10 @@ fn sunburst(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rec
         p.extend(kurbo::Arc::new(cen, (hole, hole), a1, -sweep, 0.0).append_iter(0.1));
         p.close_path();
         ctx.set_transform(m);
-        ctx.set_paint(color(series_color(rctx, c, i), 1.0));
+        let point = ChartElement::Point { series: 0, point: i };
+        ctx.set_paint(color(edit.ink(rctx, point, series_color(rctx, c, i)), 1.0));
         ctx.fill_path(&p);
+        edit.fill(point, &p, None);
         ctx.set_paint(color(Rgba::WHITE, 1.0));
         ctx.set_stroke(kurbo::Stroke::new(1.5));
         ctx.stroke_path(&p);
@@ -333,10 +354,11 @@ fn sunburst(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rec
             let mid = a0 + sweep / 2.0;
             let rr = (r + hole) / 2.0;
             let lp = Point::new(cen.x + rr * mid.cos(), cen.y + rr * mid.sin());
-            label(
+            edit.label(
                 ctx,
                 rctx,
                 m,
+                ChartElement::CategoryLabel { index: i },
                 name,
                 Rect::new(lp.x - 50.0, lp.y - base, lp.x + 50.0, lp.y + base),
                 crate::chart::LabelStyle { size: base, align: Align::Center, anchor: Anchor::Middle, col: Rgba::WHITE, bold: false },
@@ -357,7 +379,16 @@ fn lighten(col: Rgba, k: f64) -> Rgba {
 /// a banner along the top, and their children squarified inside, down to the leaves. A group
 /// and everything in it take the group's colour.
 #[allow(clippy::too_many_arguments)]
-fn tree_treemap(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64, value_label: Option<&dyn Fn(f64) -> String>) {
+fn tree_treemap(
+    ctx: &mut RenderContext,
+    rctx: &Ctx,
+    c: &Chart,
+    m: Affine,
+    area: Rect,
+    base: f64,
+    value_label: Option<&dyn Fn(f64) -> String>,
+    edit: Edit<'_>,
+) {
     let tree = c.category_tree();
     #[allow(clippy::too_many_arguments)]
     fn place(
@@ -370,17 +401,22 @@ fn tree_treemap(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area:
         col: &dyn Fn(usize) -> Rgba,
         value_label: Option<&dyn Fn(f64) -> String>,
         depth: usize,
+        edit: Edit<'_>,
     ) {
         let vals: Vec<f64> = nodes.iter().map(|n| n.value).collect();
         for (i, (n, t)) in nodes.iter().zip(squarify(&vals, r)).enumerate() {
             if t.area() <= 0.0 {
                 continue;
             }
-            let fill = col(i);
+            let point = n.leaf.map(|point| ChartElement::Point { series: 0, point });
+            let fill = point.map_or_else(|| col(i), |point| edit.ink(rctx, point, col(i)));
             if n.children.is_empty() {
                 ctx.set_transform(m);
                 ctx.set_paint(color(fill, 1.0));
                 ctx.fill_rect(&t);
+                if let Some(point) = point {
+                    edit.rect(point, t, None);
+                }
                 ctx.set_paint(color(Rgba::WHITE, 1.0));
                 ctx.set_stroke(kurbo::Stroke::new(1.0));
                 ctx.stroke_path(&t.to_path(0.1));
@@ -389,11 +425,15 @@ fn tree_treemap(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area:
                     text = format!("{text}\n{}", f(n.value));
                 }
                 let inner = t.inset(-base * 0.3);
-                if inner.width() > base && inner.height() > base {
-                    label(
+                if inner.width() > base
+                    && inner.height() > base
+                    && let Some(point) = n.leaf
+                {
+                    edit.label(
                         ctx,
                         rctx,
                         m,
+                        ChartElement::DataLabel { series: 0, point },
                         &text,
                         inner,
                         crate::chart::LabelStyle { size: base * 0.9, align: Align::Left, anchor: Anchor::Top, col: Rgba::WHITE, bold: false },
@@ -419,19 +459,19 @@ fn tree_treemap(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area:
             }
             let inner = Rect::new(t.x0 + 1.0, t.y0 + banner, t.x1 - 1.0, t.y1 - 1.0);
             let k = lighten(fill, 0.12 * (depth + 1) as f64);
-            place(ctx, rctx, m, &n.children, inner, base, &|_| k, value_label, depth + 1);
+            place(ctx, rctx, m, &n.children, inner, base, &|_| k, value_label, depth + 1, edit);
             ctx.set_transform(m);
             ctx.set_paint(color(Rgba::WHITE, 1.0));
             ctx.set_stroke(kurbo::Stroke::new(2.0));
             ctx.stroke_path(&t.to_path(0.1));
         }
     }
-    place(ctx, rctx, m, &tree, area, base, &|i| series_color(rctx, c, i), value_label, 0);
+    place(ctx, rctx, m, &tree, area, base, &|i| series_color(rctx, c, i), value_label, 0, edit);
 }
 
 /// A multi-level sunburst: the top level as the inner ring, each deeper level in the next ring
 /// out within its parent's angle, coloured by top-level group and lighter further out.
-fn tree_sunburst(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64) {
+fn tree_sunburst(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64, edit: Edit<'_>) {
     let tree = c.category_tree();
     fn depth(n: &[TreeNode]) -> usize {
         n.iter().map(|c| 1 + depth(&c.children)).max().unwrap_or(0)
@@ -457,6 +497,7 @@ fn tree_sunburst(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area
         geo: (Point, f64, f64, f64),
         base: f64,
         col: &dyn Fn(usize) -> Rgba,
+        edit: Edit<'_>,
     ) {
         let (cen, hole, ring, total) = geo;
         let sum: f64 = nodes.iter().map(|n| n.value).sum();
@@ -470,7 +511,8 @@ fn tree_sunburst(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area
             if sweep <= 0.0 {
                 continue;
             }
-            let fill = col(i);
+            let point = n.leaf.map(|point| ChartElement::Point { series: 0, point });
+            let fill = point.map_or_else(|| col(i), |point| edit.ink(rctx, point, col(i)));
             let mut p = BezPath::new();
             p.move_to(Point::new(cen.x + ri * a.cos(), cen.y + ri * a.sin()));
             p.line_to(Point::new(cen.x + ro * a.cos(), cen.y + ro * a.sin()));
@@ -482,6 +524,9 @@ fn tree_sunburst(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area
             ctx.set_transform(m);
             ctx.set_paint(color(fill, 1.0));
             ctx.fill_path(&p);
+            if let Some(point) = point {
+                edit.fill(point, &p, None);
+            }
             ctx.set_paint(color(Rgba::WHITE, 1.0));
             ctx.set_stroke(kurbo::Stroke::new(1.5));
             ctx.stroke_path(&p);
@@ -491,25 +536,35 @@ fn tree_sunburst(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area
             if sweep * rr > base * 2.5 && !n.name.is_empty() {
                 let lp = Point::new(cen.x + rr * mid.cos(), cen.y + rr * mid.sin());
                 let half = (ring * 0.48).max(base);
-                label(
-                    ctx,
-                    rctx,
-                    m,
-                    &n.name,
-                    Rect::new(lp.x - half, lp.y - base, lp.x + half, lp.y + base),
-                    crate::chart::LabelStyle { size: base * 0.9, align: Align::Center, anchor: Anchor::Middle, col: Rgba::WHITE, bold: false },
-                );
+                let rect = Rect::new(lp.x - half, lp.y - base, lp.x + half, lp.y + base);
+                let style =
+                    crate::chart::LabelStyle { size: base * 0.9, align: Align::Center, anchor: Anchor::Middle, col: Rgba::WHITE, bold: false };
+                if let Some(index) = n.leaf {
+                    edit.label(ctx, rctx, m, ChartElement::CategoryLabel { index }, &n.name, rect, style);
+                } else {
+                    label(ctx, rctx, m, &n.name, rect, style);
+                }
             }
             if !n.children.is_empty() {
                 let k = lighten(fill, 0.15);
-                ring_of(ctx, rctx, m, &n.children, a, sweep, d + 1, (cen, hole, ring, total), base, &|_| k);
+                ring_of(ctx, rctx, m, &n.children, a, sweep, d + 1, (cen, hole, ring, total), base, &|_| k, edit);
             }
             a = a1;
         }
     }
-    ring_of(ctx, rctx, m, &tree, -std::f64::consts::FRAC_PI_2, std::f64::consts::TAU, 0, (cen, hole, ring, total), base, &|i| {
-        series_color(rctx, c, i)
-    });
+    ring_of(
+        ctx,
+        rctx,
+        m,
+        &tree,
+        -std::f64::consts::FRAC_PI_2,
+        std::f64::consts::TAU,
+        0,
+        (cen, hole, ring, total),
+        base,
+        &|i| series_color(rctx, c, i),
+        edit,
+    );
 }
 
 /// A box chart's summaries: per series, per group.

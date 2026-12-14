@@ -82,6 +82,8 @@ pub struct UiState {
     pub ui_scale: f32,
     /// Format Shape pane: tab (`fill`, `effects`, `size`, `picture`, `text`).
     pub format_tab: String,
+    /// ThinkCraft's active pane tab.
+    pub thinkcraft_tab: String,
     /// The Text Pane's current SmartArt line (Add Shape, Promote and Demote act on it).
     pub smartart_row: usize,
     /// A Text Pane line to focus once it is drawn (after Enter, Tab or Backspace rebuilt the list).
@@ -121,6 +123,7 @@ impl Default for UiState {
             show_keep_cursor: false,
             ui_scale: 1.0,
             format_tab: "fill".into(),
+            thinkcraft_tab: "Data".into(),
             smartart_row: 0,
             smartart_focus: None,
             smartart_drafts: (0, vec![]),

@@ -22,12 +22,17 @@ mod text_fields;
 
 use album::{photo_album, photo_album_edit};
 pub use chart::chart_type;
-use chart::{chart, chart_data, chart_options, chart_type_cmd};
+use chart::{
+    chart, chart_annotations, chart_data, chart_data_batch, chart_element_style, chart_element_value, chart_link_attempt, chart_options,
+    chart_type_cmd,
+};
 use links::{action_button, hyperlink, shape_action};
 pub use picture::content_type;
 pub(crate) use picture::media_bytes;
 use picture::{audio, picture, video};
-use text_fields::{date_time, slide_number, symbol, word_art};
+use text_fields::{
+    date_time, slide_number, symbol, thinkcraft_text_field_bind, thinkcraft_text_field_refresh, thinkcraft_text_field_reset, word_art,
+};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -127,16 +132,88 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Data",
             ["Chart Design", "Data"],
             None,
-            "{categories?: [..], levels?: [[..]] (outer category levels, innermost first), series?: [{name, values}], id?}",
+            "{categories?: [..], levels?: [[..]] (outer category levels, innermost first), series?: [{name, values}], offlinevizLink?: {...} (persist source provenance on the chart), id?}",
             has_selection,
             chart_data
+        ),
+        cmd!(
+            "chart.dataBatch",
+            "Refresh Linked Charts",
+            ["Chart Design", "Data"],
+            None,
+            "{updates: [{id, categories?, levels?, series?, offlinevizLink?}], textUpdates?: [{id, updates: [{fieldId, value, link}]}]} — validates and commits chart and inline text updates as one undoable operation",
+            has_selection,
+            chart_data_batch
+        ),
+        cmd!(
+            "chart.linkAttempt",
+            "Record Workbook Link Attempt",
+            ["Chart Design", "Data"],
+            None,
+            "{attempt: {status: failed|cancelled, reason?}, id?} — records an attempt without changing the last successful chart values or source revision",
+            has_selection,
+            chart_link_attempt
+        ),
+        cmd!(
+            "thinkcraft.textFieldBind",
+            "Bind Selected Text to Workbook",
+            ["ThinkCraft", "Link"],
+            None,
+            "{fieldId, value, binding, id?} — replaces the active text selection with an inline workbook field and saves its binding as one undoable edit",
+            has_selection,
+            thinkcraft_text_field_bind
+        ),
+        cmd!(
+            "thinkcraft.textFieldRefresh",
+            "Refresh Linked Text Fields",
+            ["ThinkCraft", "Link"],
+            None,
+            "{id, updates: [{fieldId, value, link}]} — updates non-overridden fields while preserving edited field text and surrounding formatting",
+            has_selection,
+            thinkcraft_text_field_refresh
+        ),
+        cmd!(
+            "thinkcraft.textFieldReset",
+            "Reset Linked Text to Source",
+            ["ThinkCraft", "Link"],
+            None,
+            "{id, fieldId} — restore the latest saved source candidate for a linked field, clearing its literal override in one undoable edit",
+            has_selection,
+            thinkcraft_text_field_reset
+        ),
+        cmd!(
+            "chart.annotations",
+            "Edit Chart Annotations",
+            ["ThinkCraft", "Annotations"],
+            None,
+            "{id?, annotations: {axisBreak?: {kind: trim, minimum} | {kind: skip, from, to}, marks?: [{kind: valueLine, value, label, anchor?: {series, category}} | {kind: difference, from: {series, category}, to: {series, category}} | {kind: cagr, from: {series, category}, to: {series, category}, years}]}}",
+            has_selection,
+            chart_annotations
+        ),
+        cmd!(
+            "chart.elementStyle",
+            "Format Chart Element",
+            [],
+            None,
+            "{id?, element: {kind, index?, series?, point?, secondary?, vertical?}, style: {color?, font?, size?, bold?, text? (data labels), offset?: [x,y]}} — pass an empty style to reset it",
+            has_selection,
+            chart_element_style
+        ),
+        cmd!(
+            "chart.elementValue",
+            "Change Chart Point Value",
+            [],
+            None,
+            "{id?, element: {kind: point, series, point}, value: number} — set a point in a chart with local data",
+            has_selection,
+            chart_element_value
         ),
         cmd!(
             "chart.options",
             "Chart Elements",
             ["Chart Design", "Chart Layouts"],
             None,
-            "{title?: string|null, legend?: b|t|l|r|null, dataLabels?: bool, gridlines?: bool, palette?, binCount?: n|null, binSize?: n|null, subtotals?: [point index], quartiles?: exclusive|inclusive, upDownBars?: bool, textColor?: #RRGGBB|accent1..6|tx1…|null (title, axes, legend and labels; null for PowerPoint's default: the theme's text colour at 65 % plus 35 %, 595959 on a light theme), id?}",
+            "{title?: string|null, axisTitleX?: string|null, axisTitleY?: string|null, legend?: b|t|l|r|null, dataLabels?: bool, gridlines?: bool, palette?, numberFormat?: Excel format string|null (all data labels), yFormat?: Excel format string|null (primary value axis), y2Format?: Excel format string|null (secondary value axis), binCount?: n|null, binSize?: n|null, subtotals?: [point index], quartiles?: exclusive|inclusive, upDownBars?: bool, seriesRoles?: [{index, kind?: column|stackedColumn|percentColumn|line|lineMarkers, secondaryAxis?: bool}] (combo charts), textColor?: #RRGGBB|accent1..6|tx1…|null (title, axes, legend and labels; null for PowerPoint's default: the theme's text colour at 65 % plus 35 %, 595959 on a light theme), id?}",
             has_selection,
             chart_options
         ),

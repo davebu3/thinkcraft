@@ -47,6 +47,10 @@ pub fn current() -> &'static DataDir {
     static DIR: OnceLock<DataDir> = OnceLock::new();
     DIR.get_or_init(|| match crate::launch_profile::current().root() {
         Some(root) => DataDir { dir: Some(root.to_path_buf()), mode: Mode::Override },
+        None if deckcraft_ui_egui::os_window::identity() == deckcraft_ui_egui::os_window::LaunchIdentity::ThinkCraft => {
+            let dir = std::env::var_os("APPDATA").map(|path| PathBuf::from(path).join("ThinkCraft").join("DeckCraft"));
+            DataDir { dir, mode: Mode::Override }
+        }
         None => DataDir { dir: platform_dir(|key| std::env::var_os(key)), mode: Mode::Platform },
     })
 }

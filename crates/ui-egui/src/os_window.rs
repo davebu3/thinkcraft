@@ -9,6 +9,7 @@ pub const APP_ID: &str = "ai.storyteller.deckcraft";
 pub enum LaunchIdentity {
     Stable,
     NightlyV1,
+    ThinkCraft,
 }
 
 static IDENTITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -17,6 +18,7 @@ pub fn select_identity(identity: LaunchIdentity) -> Result<(), String> {
     let value = match identity {
         LaunchIdentity::Stable => 1,
         LaunchIdentity::NightlyV1 => 2,
+        LaunchIdentity::ThinkCraft => 3,
     };
     IDENTITY
         .compare_exchange(0, value, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
@@ -25,13 +27,18 @@ pub fn select_identity(identity: LaunchIdentity) -> Result<(), String> {
 }
 
 pub fn identity() -> LaunchIdentity {
-    if IDENTITY.load(std::sync::atomic::Ordering::Acquire) == 2 { LaunchIdentity::NightlyV1 } else { LaunchIdentity::Stable }
+    match IDENTITY.load(std::sync::atomic::Ordering::Acquire) {
+        2 => LaunchIdentity::NightlyV1,
+        3 => LaunchIdentity::ThinkCraft,
+        _ => LaunchIdentity::Stable,
+    }
 }
 
 pub const fn id_for(identity: LaunchIdentity) -> &'static str {
     match identity {
         LaunchIdentity::Stable => APP_ID,
         LaunchIdentity::NightlyV1 => "ai.storyteller.deckcraft.nightly-v1",
+        LaunchIdentity::ThinkCraft => "ThinkCraft.DeckCraft",
     }
 }
 
@@ -43,6 +50,7 @@ pub const fn name_for(identity: LaunchIdentity) -> &'static str {
     match identity {
         LaunchIdentity::Stable => "DeckCraft",
         LaunchIdentity::NightlyV1 => "DeckCraft Nightly",
+        LaunchIdentity::ThinkCraft => "ThinkCraft DeckCraft",
     }
 }
 

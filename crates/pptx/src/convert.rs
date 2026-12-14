@@ -1079,7 +1079,9 @@ fn chart_type_to(k: dm_chart::ChartType) -> cd_chart::ChartType {
         dm_chart::ChartType::LineMarkers => cd_chart::ChartType::LineMarkers,
         dm_chart::ChartType::StackedLine => cd_chart::ChartType::StackedLine,
         dm_chart::ChartType::Area => cd_chart::ChartType::Area,
-        dm_chart::ChartType::StackedArea => cd_chart::ChartType::StackedArea,
+        dm_chart::ChartType::StackedArea | dm_chart::ChartType::PercentArea => cd_chart::ChartType::StackedArea,
+        dm_chart::ChartType::PercentMekko => cd_chart::ChartType::PercentColumn,
+        dm_chart::ChartType::BarMekko => cd_chart::ChartType::StackedColumn,
         dm_chart::ChartType::Pie => cd_chart::ChartType::Pie,
         dm_chart::ChartType::Doughnut => cd_chart::ChartType::Doughnut,
         dm_chart::ChartType::Scatter => cd_chart::ChartType::Scatter,
@@ -1347,6 +1349,9 @@ fn chart_to(c: &dm_chart::Chart) -> cd_chart::Chart {
             dst.refs = src.refs;
         }
     }
+    if !c.verbatim {
+        crate::thinkcraft_chart::write_extension(c, &mut out);
+    }
     out
 }
 
@@ -1373,6 +1378,7 @@ fn chart_from(c: cd_chart::Chart) -> dm_chart::Chart {
         kind: chart_type_from(c.kind),
         title: c.title,
         categories: c.categories,
+        category_widths: Vec::new(),
         series: c.series.into_iter().map(series_from).collect(),
         legend: c.legend,
         legend_overlay: c.legend_overlay,
@@ -1418,9 +1424,17 @@ fn chart_from(c: cd_chart::Chart) -> dm_chart::Chart {
         raw: c.raw,
         verbatim: c.verbatim,
         kept: chart_kept_from(c.kept),
+        annotations: dm_chart::ChartAnnotations::default(),
+        element_styles: dm_chart::ChartElementStyles::default(),
     };
     if let Some(raw) = &out.raw {
         apply_series_dlbls_delete(raw, &mut out.series);
+        if !out.verbatim
+            && let Some((kind, widths)) = crate::thinkcraft_chart::read_extension(raw, out.kind, out.categories.len())
+        {
+            out.kind = kind;
+            out.category_widths = widths;
+        }
     }
     out
 }
@@ -1876,14 +1890,14 @@ fn shape_to(s: &deckcraft_model::Shape) -> craft_pptx::Shape {
         decorative: s.decorative,
         click: s.click.as_ref().map(hyperlink_to),
         hover: s.hover.as_ref().map(hyperlink_to),
-        tags: s.tags.clone(),
+        tags: crate::chart_previews::export_tags(s),
         raw_ext: s.raw_ext.clone(),
         diagram: s.diagram.as_ref().map(diagram_to),
     }
 }
 
 fn shape_from(s: craft_pptx::Shape) -> deckcraft_model::Shape {
-    deckcraft_model::Shape {
+    let mut shape = deckcraft_model::Shape {
         id: shape_id_from(s.id),
         name: s.name,
         xfrm: s.xfrm,
@@ -1912,7 +1926,9 @@ fn shape_from(s: craft_pptx::Shape) -> deckcraft_model::Shape {
         tags: s.tags,
         raw_ext: s.raw_ext,
         diagram: s.diagram.map(diagram_from),
-    }
+    };
+    crate::chart_previews::import_chart_edits(&mut shape);
+    shape
 }
 
 fn background_to(b: &deckcraft_model::Background) -> craft_pptx::Background {
@@ -1978,11 +1994,13 @@ fn slide_to(s: &deckcraft_model::Slide) -> craft_pptx::Slide {
 }
 
 fn slide_from(s: craft_pptx::Slide) -> deckcraft_model::Slide {
+    let mut shapes = s.shapes.into_iter().map(shape_from).collect();
+    crate::chart_previews::restore_editable(&mut shapes);
     deckcraft_model::Slide {
         id: slide_id_from(s.id),
         layout: layout_id_from(s.layout),
         name: s.name,
-        shapes: s.shapes.into_iter().map(shape_from).collect(),
+        shapes,
         background: s.background.map(background_from),
         hidden: s.hidden,
         show_master_shapes: s.show_master_shapes,

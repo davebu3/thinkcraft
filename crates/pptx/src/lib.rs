@@ -8,7 +8,9 @@
 #![forbid(unsafe_code)]
 
 mod cfb;
+mod chart_previews;
 mod convert;
+mod thinkcraft_chart;
 mod xml;
 
 pub use craft_pptx::MAX_TAG_BYTES;
@@ -862,6 +864,17 @@ pub fn export_as(p: &Presentation, ext: &str) -> Result<Vec<u8>, PptxError> {
     let ext = ext.trim_start_matches('.').to_ascii_lowercase();
     let bytes = craft_pptx::export_as(&convert::pres_to_craft(p), &DeckDefaults, &ext)?;
     patch_exported_slides(p, bytes)
+}
+
+/// Write an Office presentation with a visible preview of each customized chart the callback
+/// can render. The callback supplies a transparent PNG in the chart's untransformed local
+/// bounds. The native chart and its custom element settings remain available on reopen in DeckCraft.
+pub fn export_as_with_chart_previews(
+    p: &Presentation,
+    ext: &str,
+    preview: &dyn Fn(&Presentation, &deckcraft_model::Slide, &Shape) -> Option<Vec<u8>>,
+) -> Result<Vec<u8>, PptxError> {
+    export_as(&chart_previews::with_previews(p, preview)?, ext)
 }
 
 #[cfg(test)]

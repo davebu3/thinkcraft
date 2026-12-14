@@ -4,6 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::style::{ColorRef, Fill, Line};
 
+mod annotations;
+mod elements;
+pub use annotations::{AnnotationPoint, AxisBreak, ChartAnnotation, ChartAnnotations};
+pub use elements::{AnnotationLabelPosition, ChartElement, ChartElementStyle, ChartElementStyles, MAX_ELEMENT_STYLES};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ChartType {
@@ -19,6 +24,7 @@ pub enum ChartType {
     StackedLine,
     Area,
     StackedArea,
+    PercentArea,
     Pie,
     Doughnut,
     Scatter,
@@ -27,6 +33,10 @@ pub enum ChartType {
     FilledRadar,
     Stock,
     Surface,
+    /// Variable-width columns with each category normalized to 100% height.
+    PercentMekko,
+    /// Variable-width stacked columns whose component heights are absolute values.
+    BarMekko,
     Histogram,
     Pareto,
     BoxWhisker,
@@ -84,6 +94,7 @@ impl ChartType {
             ChartType::StackedLine => "Stacked Line",
             ChartType::Area => "Area",
             ChartType::StackedArea => "Stacked Area",
+            ChartType::PercentArea => "100% Stacked Area",
             ChartType::Pie => "Pie",
             ChartType::Doughnut => "Doughnut",
             ChartType::Scatter => "Scatter",
@@ -92,6 +103,8 @@ impl ChartType {
             ChartType::FilledRadar => "Filled Radar",
             ChartType::Stock => "Stock",
             ChartType::Surface => "Surface",
+            ChartType::PercentMekko => "Percentage Mekko",
+            ChartType::BarMekko => "Bar Mekko",
             ChartType::Histogram => "Histogram",
             ChartType::Pareto => "Pareto",
             ChartType::BoxWhisker => "Box and Whisker",
@@ -127,12 +140,13 @@ impl ChartType {
                 | ChartType::StackedBar
                 | ChartType::StackedLine
                 | ChartType::StackedArea
+                | ChartType::PercentArea
                 | ChartType::PercentColumn
                 | ChartType::PercentBar
         )
     }
     pub fn percent(self) -> bool {
-        matches!(self, ChartType::PercentColumn | ChartType::PercentBar)
+        matches!(self, ChartType::PercentColumn | ChartType::PercentBar | ChartType::PercentArea | ChartType::PercentMekko)
     }
 }
 
@@ -320,6 +334,10 @@ pub struct Chart {
     pub kind: ChartType,
     pub title: Option<String>,
     pub categories: Vec<String>,
+    /// Variable horizontal widths for Mekko categories. Empty means derive width from the total
+    /// values for Percentage Mekko; Bar Mekko requires an explicit width for every category.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub category_widths: Vec<f64>,
     pub series: Vec<Series>,
     pub legend: Option<String>,
     /// `c:legend/c:overlay`: the legend is drawn over the plot instead of shrinking it.
@@ -352,6 +370,10 @@ pub struct Chart {
     pub vary_colors: bool,
     pub y_min: Option<f64>,
     pub y_max: Option<f64>,
+    #[serde(skip_serializing_if = "ChartAnnotations::is_empty")]
+    pub annotations: ChartAnnotations,
+    #[serde(skip_serializing_if = "ChartElementStyles::is_empty")]
+    pub element_styles: ChartElementStyles,
     /// The value axis' major unit, when the chart fixes it.
     pub y_major: Option<f64>,
     /// `c:scaling/c:logBase`: the value axis is logarithmic in this base (2–1000).
@@ -469,6 +491,7 @@ impl Default for Chart {
             kind: ChartType::Column,
             title: Some("Chart Title".into()),
             categories: vec![],
+            category_widths: vec![],
             series: vec![],
             legend: Some("b".into()),
             legend_overlay: false,
@@ -490,6 +513,8 @@ impl Default for Chart {
             vary_colors: false,
             y_min: None,
             y_max: None,
+            annotations: ChartAnnotations::default(),
+            element_styles: ChartElementStyles::default(),
             y_major: None,
             y_log_base: None,
             y_format: None,
@@ -515,6 +540,81 @@ impl Default for Chart {
 }
 
 impl Chart {
+    /// Calculate variable-width category bands and stacked component ranges for either Mekko type.
+    /// Returned x and percentage y coordinates are normalized to 0..1; Bar Mekko y coordinates
+    /// remain in the chart's absolute value units.
+    pub fn mekko_layout(&self) -> Result<MekkoLayout, MekkoLayoutError> {
+        if !matches!(self.kind, ChartType::PercentMekko | ChartType::BarMekko) {
+            return Err(MekkoLayoutError::NotMekko);
+        }
+        if self.categories.is_empty() {
+            return Err(MekkoLayoutError::EmptyCategories);
+        }
+        if self.series.is_empty() {
+            return Err(MekkoLayoutError::EmptySeries);
+        }
+        if !self.category_widths.is_empty() && self.category_widths.len() != self.categories.len() {
+            return Err(MekkoLayoutError::WidthCountMismatch);
+        }
+        if self.kind == ChartType::BarMekko && self.category_widths.is_empty() {
+            return Err(MekkoLayoutError::WidthsRequired);
+        }
+
+        let mut category_totals = Vec::with_capacity(self.categories.len());
+        let mut values_by_category = Vec::with_capacity(self.categories.len());
+        for category_index in 0..self.categories.len() {
+            let mut values = Vec::with_capacity(self.series.len());
+            let mut total = 0.0;
+            for series in &self.series {
+                let value = series.values.get(category_index).copied().flatten().ok_or(MekkoLayoutError::MissingValue)?;
+                if !value.is_finite() || value < 0.0 {
+                    return Err(MekkoLayoutError::InvalidValue);
+                }
+                total += value;
+                if !total.is_finite() {
+                    return Err(MekkoLayoutError::InvalidValue);
+                }
+                values.push(value);
+            }
+            if self.kind == ChartType::PercentMekko && total <= 0.0 {
+                return Err(MekkoLayoutError::NonPositiveCategoryTotal);
+            }
+            category_totals.push(total);
+            values_by_category.push(values);
+        }
+
+        let widths = if self.category_widths.is_empty() { &category_totals } else { &self.category_widths };
+        if widths.iter().any(|width| !width.is_finite() || *width <= 0.0) {
+            return Err(MekkoLayoutError::InvalidWidth);
+        }
+        let total_width: f64 = widths.iter().sum();
+        if !total_width.is_finite() || total_width <= 0.0 {
+            return Err(MekkoLayoutError::InvalidWidth);
+        }
+
+        let mut x = 0.0;
+        let mut max_height: f64 = 0.0;
+        let mut categories = Vec::with_capacity(self.categories.len());
+        for (category_index, values) in values_by_category.iter().enumerate() {
+            let category_total = category_totals[category_index];
+            let width = widths[category_index] / total_width;
+            let x_end = if category_index + 1 == self.categories.len() { 1.0 } else { x + width };
+            let mut height = 0.0;
+            let segments = values
+                .iter()
+                .map(|value| {
+                    let start = height;
+                    height += *value;
+                    if self.kind == ChartType::PercentMekko { (start / category_total, height / category_total) } else { (start, height) }
+                })
+                .collect();
+            max_height = max_height.max(height);
+            categories.push(MekkoCategoryLayout { x_start: x, x_end, segments });
+            x = x_end;
+        }
+        Ok(MekkoLayout { categories, max_height })
+    }
+
     fn sample_treemap_sunburst(kind: ChartType) -> Self {
         let mut c = Chart {
             kind,
@@ -835,6 +935,32 @@ impl Chart {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MekkoLayoutError {
+    NotMekko,
+    EmptyCategories,
+    EmptySeries,
+    WidthCountMismatch,
+    WidthsRequired,
+    InvalidWidth,
+    MissingValue,
+    InvalidValue,
+    NonPositiveCategoryTotal,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MekkoCategoryLayout {
+    pub x_start: f64,
+    pub x_end: f64,
+    pub segments: Vec<(f64, f64)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MekkoLayout {
+    pub categories: Vec<MekkoCategoryLayout>,
+    pub max_height: f64,
+}
+
 /// The (min, max, major unit) of an axis over the data range [lo, hi]: `fmin`/`fmax`/`major`
 /// where the chart fixes them; otherwise Office's automatic limits, rounded out to the smallest
 /// 1-2-5 unit giving at most `max_intervals` intervals:
@@ -958,6 +1084,55 @@ pub fn nice_scale(lo: f64, hi: f64) -> (f64, f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mekko_layout_uses_category_totals_as_default_width_and_normalizes_segments() {
+        let mut chart = Chart::default();
+        chart.kind = ChartType::PercentMekko;
+        chart.categories = vec!["Enterprise".into(), "Mid-market".into()];
+        chart.series = vec![
+            Series { name: "Company".into(), values: vec![Some(60.0), Some(30.0)], ..Default::default() },
+            Series { name: "Competitor".into(), values: vec![Some(40.0), Some(30.0)], ..Default::default() },
+        ];
+
+        let layout = chart.mekko_layout().expect("valid percentage Mekko data");
+        assert_eq!(layout.categories.len(), 2);
+        assert!((layout.categories[0].x_end - layout.categories[0].x_start - 0.625).abs() < 1e-12);
+        assert!((layout.categories[1].x_end - layout.categories[1].x_start - 0.375).abs() < 1e-12);
+        assert_eq!(layout.categories[0].segments, vec![(0.0, 0.6), (0.6, 1.0)]);
+        assert_eq!(layout.categories[1].segments, vec![(0.0, 0.5), (0.5, 1.0)]);
+    }
+
+    #[test]
+    fn bar_mekko_uses_explicit_widths_and_absolute_component_heights() {
+        let mut chart = Chart::default();
+        chart.kind = ChartType::BarMekko;
+        chart.categories = vec!["A".into(), "B".into()];
+        chart.category_widths = vec![2.0, 3.0];
+        chart.series = vec![
+            Series { name: "One".into(), values: vec![Some(2.0), Some(3.0)], ..Default::default() },
+            Series { name: "Two".into(), values: vec![Some(3.0), Some(1.0)], ..Default::default() },
+        ];
+
+        let layout = chart.mekko_layout().expect("valid bar Mekko data");
+        assert!((layout.categories[0].x_end - 0.4).abs() < 1e-12);
+        assert!((layout.categories[1].x_end - 1.0).abs() < 1e-12);
+        assert_eq!(layout.categories[0].segments, vec![(0.0, 2.0), (2.0, 5.0)]);
+        assert_eq!(layout.max_height, 5.0);
+    }
+
+    #[test]
+    fn mekko_layout_rejects_missing_negative_and_zero_total_inputs() {
+        let mut chart = Chart::default();
+        chart.kind = ChartType::PercentMekko;
+        chart.categories = vec!["A".into()];
+        chart.series = vec![Series { name: "One".into(), values: vec![Some(0.0)], ..Default::default() }];
+        assert_eq!(chart.mekko_layout(), Err(MekkoLayoutError::NonPositiveCategoryTotal));
+        chart.series[0].values[0] = None;
+        assert_eq!(chart.mekko_layout(), Err(MekkoLayoutError::MissingValue));
+        chart.series[0].values[0] = Some(-1.0);
+        assert_eq!(chart.mekko_layout(), Err(MekkoLayoutError::InvalidValue));
+    }
 
     #[test]
     fn tiny_data_keeps_its_own_scale() {
@@ -1128,6 +1303,8 @@ mod tests {
         let mut p = column(&[42.1, 18.7, 6.3]);
         p.kind = ChartType::PercentColumn;
         assert_eq!(scale(&p), (0.0, 1.0, 0.1));
+        assert_eq!(p.axis_scale(false, 5), Some((0.0, 1.0, 0.2)));
+        p.kind = ChartType::PercentArea;
         assert_eq!(p.axis_scale(false, 5), Some((0.0, 1.0, 0.2)));
     }
 

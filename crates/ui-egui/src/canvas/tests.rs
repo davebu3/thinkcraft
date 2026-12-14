@@ -106,6 +106,128 @@ fn harness() -> Harness<'static, SlideApp> {
     h
 }
 
+#[test]
+fn chart_canvas_drag_selects_a_column_and_changes_only_its_value() {
+    use deckcraft_model::chart::ChartElement;
+    use deckcraft_model::{ShapeId, ShapeKind};
+
+    let mut h = harness();
+    let app = h.state_mut();
+    let id = app
+        .run(
+            "insert.chart",
+            json!({
+                "type": "column", "rect": [130, 95, 570, 345], "categories": ["A", "B", "C"],
+                "series": [{"name": "Revenue", "values": [5, 9, 7]}]
+            }),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let shape = ShapeId(id as u32);
+    h.run_steps(3);
+    let position = {
+        let app = h.state();
+        let doc = app.session.active().unwrap();
+        let chart = doc.shape(shape).unwrap();
+        let layout = deckcraft_render::chart_edit_layout(&doc.doc, doc.current_slide().unwrap(), chart).unwrap();
+        let point = ChartElement::Point { series: 0, point: 1 };
+        let region = layout.elements.iter().find(|region| region.element == point).unwrap();
+        let local = region.bounds.center();
+        assert_eq!(layout.hit(local, 2.0).unwrap().element, point);
+        let xf = Xf { origin: app.slide_rect.unwrap().min, scale: app.canvas_scale };
+        xf.to_screen(chart.xfrm.unwrap().affine() * local)
+    };
+    let edit_depth = h.state().session.active().unwrap().history.undo.len();
+    let release = position - vec2(0.0, 28.0);
+    let pointer = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(Event::PointerMoved(position));
+    h.run_steps(1);
+    h.event(pointer(position, true));
+    h.run_steps(2);
+    assert!(h.query_by_label("Apply value").is_some());
+    h.event(Event::PointerMoved(release));
+    h.run_steps(2);
+    h.event(pointer(release, false));
+    h.run_steps(3);
+
+    let doc = h.state().session.active().unwrap();
+    let edited = doc.shape(shape).unwrap();
+    let ShapeKind::Chart(chart) = &edited.kind else { panic!("expected a chart") };
+    assert_eq!(edited.xfrm.unwrap().y, 95.0);
+    assert_eq!(chart.series[0].values[0], Some(5.0));
+    assert!(chart.series[0].values[1].unwrap() > 9.0);
+    assert_eq!(doc.history.undo.len(), edit_depth + 1);
+}
+
+#[test]
+fn chart_canvas_annotation_endpoints_snap_only_to_plotted_data() {
+    use deckcraft_model::chart::{ChartAnnotation, ChartElement};
+    use deckcraft_model::{ShapeId, ShapeKind};
+
+    let mut h = harness();
+    let app = h.state_mut();
+    let id = app
+        .run(
+            "insert.chart",
+            json!({
+                "type":"column", "rect":[130,95,570,345], "categories":["A","B","C"],
+                "series":[{"name":"Revenue", "values":[55,73,85]}]
+            }),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap() as u32;
+    app.run(
+        "chart.annotations",
+        json!({"id":id,"annotations":{"marks":[{
+            "kind":"cagr", "from":{"series":"Revenue","category":"A"}, "to":{"series":"Revenue","category":"B"}, "years":1
+        }]}}),
+    )
+    .unwrap();
+    h.run_steps(3);
+    let (label, endpoint, destination, blank) = {
+        let app = h.state();
+        let doc = app.session.active().unwrap();
+        let shape = doc.shape(ShapeId(id)).unwrap();
+        let layout = deckcraft_render::chart_edit_layout(&doc.doc, doc.current_slide().unwrap(), shape).unwrap();
+        let xf = Xf { origin: app.slide_rect.unwrap().min, scale: app.canvas_scale };
+        let screen = |local| xf.to_screen(shape.xfrm.unwrap().affine() * local);
+        let caption = layout.elements.iter().find(|region| region.element == ChartElement::AnnotationLabel { index: 0 }).unwrap();
+        let target = layout.data_anchors.iter().find(|anchor| anchor.category == 2).unwrap();
+        (
+            screen(caption.bounds.center()),
+            screen(layout.annotations[&0].endpoints.unwrap()[1]),
+            screen(target.position),
+            screen(Point::new(25.0, 25.0)),
+        )
+    };
+    let gesture = |h: &mut Harness<'_, SlideApp>, from: Pos2, to: Pos2| {
+        let pointer = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.event(Event::PointerMoved(from));
+        h.run_steps(1);
+        h.event(pointer(from, true));
+        h.run_steps(2);
+        h.event(Event::PointerMoved(to));
+        h.run_steps(2);
+        h.event(pointer(to, false));
+        h.run_steps(3);
+    };
+    let target = |app: &SlideApp| {
+        let doc = app.session.active().unwrap();
+        let ShapeKind::Chart(chart) = &doc.shape(ShapeId(id)).unwrap().kind else { panic!("expected a chart") };
+        let ChartAnnotation::Cagr { to, .. } = &chart.annotations.marks[0] else { panic!("expected a CAGR arrow") };
+        (to.category.clone(), doc.history.undo.len())
+    };
+    let initial = target(h.state());
+    gesture(&mut h, label, label);
+    assert!(h.query_by_label("Apply annotation").is_some());
+    gesture(&mut h, endpoint, blank);
+    assert_eq!(target(h.state()), initial, "empty space leaves the endpoint and undo history alone");
+    gesture(&mut h, endpoint, destination);
+    assert_eq!(target(h.state()), ("C".into(), initial.1 + 1));
+}
+
 /// The slide point (in slide points) under screen position `p`.
 fn slide_point(h: &Harness<'_, SlideApp>, p: Pos2) -> Pos2 {
     let (r, s) = (h.state().slide_rect.unwrap(), h.state().canvas_scale);

@@ -15,6 +15,7 @@ use serde_json::json;
 use crate::SlideApp;
 use crate::theme::{self, Tokens};
 
+mod chart_editor;
 mod context_menu;
 mod guides;
 mod ime;
@@ -342,7 +343,9 @@ pub fn show(app: &mut SlideApp, ui: &mut Ui) {
         ruler(&painter, avail, slide_rect, scale, app.session.prefs.units, &t);
         ruler_markers(app, ui, &painter, avail, xf, &t);
     }
-    pointer(app, ui, &resp, xf);
+    if app.anim_preview_active() || !chart_editor::show(app, ui, &resp, &painter, xf, &t) {
+        pointer(app, ui, &resp, xf);
+    }
     if !app.anim_preview_active() {
         overlays(app, ui, &painter, xf, &t);
         ime_output(app, ui, xf);

@@ -7,6 +7,9 @@ description = "DeckCraft desktop app"
 publish = false
 default-run = "deckcraft"
 
+[features]
+thinkcraft-local = []
+
 [lints]
 workspace = true
 

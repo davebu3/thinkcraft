@@ -148,6 +148,14 @@ impl SlideApp {
                     self.ui.format_tab = tab.to_string();
                 }
             }
+            "thinkcraft.open" => {
+                self.ui.pane = Some("thinkcraft".into());
+                if let Some(tab) = p.get("tab").and_then(Value::as_str) {
+                    if ["Data", "Chart", "Labels", "Style", "Link", "Annotations"].contains(&tab) {
+                        self.ui.thinkcraft_tab = tab.to_string();
+                    }
+                }
+            }
             "view.tab" => {
                 let tab = p.get("tab").and_then(Value::as_str).ok_or("missing `tab`")?;
                 self.ui.tab = tab.to_string();
@@ -290,5 +298,29 @@ impl SlideApp {
             _ => return Err(format!("unknown UI command `{id}`")),
         }
         Ok(Value::Null)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use deckcraft_engine::Session;
+    use serde_json::json;
+
+    use crate::{Services, SlideApp};
+
+    #[test]
+    fn thinkcraft_open_selects_a_supported_pane_tab() {
+        let mut app = SlideApp::new(Session::with_new(), Services::default());
+        app.run("thinkcraft.open", json!({ "tab": "Annotations" })).expect("ThinkCraft pane command is registered");
+        assert_eq!(app.ui.pane.as_deref(), Some("thinkcraft"));
+        assert_eq!(app.ui.thinkcraft_tab, "Annotations");
+    }
+
+    #[test]
+    fn thinkcraft_open_ignores_unknown_pane_tabs() {
+        let mut app = SlideApp::new(Session::with_new(), Services::default());
+        app.run("thinkcraft.open", json!({ "tab": "Unexpected" })).expect("ThinkCraft pane command is registered");
+        assert_eq!(app.ui.pane.as_deref(), Some("thinkcraft"));
+        assert_eq!(app.ui.thinkcraft_tab, "Data");
     }
 }

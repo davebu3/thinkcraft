@@ -229,3 +229,36 @@ pub fn render_shape(pres: &Presentation, slide: &Slide, id: ShapeId, scale: f64)
         Some(r.finish(ctx, w, h))
     })
 }
+
+/// A bounded chart fallback in local coordinates. The slide still supplies its theme; the exported
+/// picture applies the chart's shape transform (including any group transform) in PowerPoint.
+pub fn chart_preview_png(pres: &Presentation, slide: &Slide, shape: &Shape) -> Option<Vec<u8>> {
+    let deckcraft_model::ShapeKind::Chart(chart) = &shape.kind else { return None };
+    let rctx = Ctx::for_slide(pres, slide)?;
+    let bounds = resolve::xfrm(&rctx, shape);
+    if !(bounds.w.is_finite() && bounds.h.is_finite() && bounds.w > 0.0 && bounds.h > 0.0) {
+        return None;
+    }
+    let scale = (2048.0 / bounds.w.max(bounds.h)).min(2.0);
+    let width = (bounds.w * scale).ceil().clamp(1.0, 2048.0) as u16;
+    let height = (bounds.h * scale).ceil().clamp(1.0, 2048.0) as u16;
+    let mut ctx = RenderContext::new_with(width, height, vello_cpu::RenderSettings { num_threads: 0, ..Default::default() });
+    let transform = Affine::scale_non_uniform(f64::from(width) / bounds.w, f64::from(height) / bounds.h);
+    super::chart::draw(&mut ctx, &rctx, chart, transform, bounds.w, bounds.h);
+    let bytes = RENDERER.with(|renderer| renderer.borrow_mut().finish(ctx, width, height)).to_png();
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+/// Regions of an editable chart in chart-local points, using the actual drawing layout.
+pub fn chart_edit_layout(pres: &Presentation, slide: &Slide, shape: &Shape) -> Option<crate::ChartEditLayout> {
+    let deckcraft_model::ShapeKind::Chart(chart) = &shape.kind else { return None };
+    if chart.verbatim || shape.hidden {
+        return None;
+    }
+    let rctx = Ctx::for_slide(pres, slide)?;
+    let bounds = resolve::xfrm(&rctx, shape);
+    if !(bounds.w.is_finite() && bounds.h.is_finite() && bounds.w > 0.0 && bounds.h > 0.0) {
+        return None;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::chart::edit_layout(&rctx, chart, bounds.w, bounds.h))).ok()
+}

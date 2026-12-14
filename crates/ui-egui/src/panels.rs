@@ -18,6 +18,7 @@ mod effect_presets;
 mod format_shape;
 mod smartart;
 mod thesaurus;
+pub(crate) mod thinkcraft;
 
 use animation::animation;
 use background::background;
@@ -29,6 +30,7 @@ pub(crate) use format_shape::text_transparency_slider;
 use format_shape::{fill_transparency_to_apply, solid_fill_transparency_percent};
 use smartart::smartart;
 use thesaurus::thesaurus;
+use thinkcraft::show as thinkcraft;
 
 pub fn show(app: &mut SlideApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
@@ -50,6 +52,7 @@ pub fn show(app: &mut SlideApp, ui: &mut Ui) {
                 "smartart" => "Text Pane",
                 "thesaurus" => "Thesaurus",
                 "revisions" => "Revisions",
+                "thinkcraft" => "ThinkCraft",
                 _ => "Pane",
             };
             ui.horizontal(|ui| {
@@ -76,6 +79,7 @@ pub fn show(app: &mut SlideApp, ui: &mut Ui) {
                 "smartart" => smartart(app, ui),
                 "thesaurus" => thesaurus(app, ui),
                 "revisions" => revisions(app, ui),
+                "thinkcraft" => thinkcraft(app, ui),
                 _ => {}
             });
         });

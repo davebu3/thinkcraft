@@ -115,6 +115,7 @@ pub const UI_COMMANDS: &[(&str, &str, Option<&str>, &str)] = &[
     ("view.zoomDialog", "Zoom…", None, "{}"),
     ("view.fit", "Fit to Window", None, "{}"),
     ("view.pane", "Task Pane", None, "{pane: format|animation|selection|comments|designer|background|smartart|null}"),
+    ("thinkcraft.open", "ThinkCraft Pane", None, "{tab?: Data|Chart|Labels|Style|Link}"),
     ("review.thesaurusPane", "Thesaurus", Some("Shift+F7"), "{word?}: open the Thesaurus pane on the selected word"),
     ("view.tab", "Ribbon Tab", None, "{tab}"),
     ("view.collapseRibbon", "Collapse the Ribbon", Some("Cmd+F1"), "{}"),
@@ -492,6 +493,8 @@ mod slide_size_tests;
 mod split_button_tests;
 #[cfg(test)]
 mod texture_limit_tests;
+#[cfg(test)]
+mod thinkcraft_ui_tests;
 #[cfg(test)]
 mod ui_soak_tests;
 #[cfg(test)]

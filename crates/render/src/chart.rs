@@ -1,10 +1,10 @@
 //! Charts: title, plot area with axes and gridlines, series marks, legend.
 
-use std::collections::HashMap;
+use std::{cell::RefCell, collections::HashMap};
 
 use deckcraft_color::{ColorTransform, Rgba, SchemeSlot};
 use deckcraft_model::Shape;
-use deckcraft_model::chart::{Chart, ChartType, TrendlineType, axis_scale};
+use deckcraft_model::chart::{Chart, ChartElement, ChartType, TrendlineType, axis_scale};
 use deckcraft_model::resolve::Ctx;
 use deckcraft_model::style::{ColorRef, Fill};
 use deckcraft_model::text::{Align, Anchor, Bullet, TextBody};
@@ -12,6 +12,11 @@ use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
 use vello_cpu::RenderContext;
 
 use crate::color;
+
+mod annotations;
+pub(crate) mod edit;
+pub use edit::{ChartAnnotationAxis, ChartAnnotationLayout, ChartDataAnchor, ChartEditLayout, ChartRegion};
+use edit::{Edit, ValueScale};
 
 const SLOTS: [SchemeSlot; 6] =
     [SchemeSlot::Accent1, SchemeSlot::Accent2, SchemeSlot::Accent3, SchemeSlot::Accent4, SchemeSlot::Accent5, SchemeSlot::Accent6];
@@ -34,6 +39,9 @@ pub fn series_color(ctx: &Ctx, c: &Chart, i: usize) -> Rgba {
 /// A series' one colour (lines, areas, markers): its solid fill, a pattern's foreground, else the
 /// palette's.
 pub(crate) fn series_fill(ctx: &Ctx, c: &Chart, i: usize, s: Option<&deckcraft_model::chart::Series>) -> Rgba {
+    if let Some(color) = c.element_style(ChartElement::Series { series: i }).and_then(|style| style.color.as_ref()) {
+        return ctx.color(color, None);
+    }
     match s.and_then(|s| s.fill.as_ref()) {
         Some(Fill::Solid { color: cc }) => ctx.color(cc, None),
         Some(Fill::Pattern(p)) => ctx.color(&p.fg, None),
@@ -104,8 +112,14 @@ fn bar_outline(ctx: &Ctx, s: &deckcraft_model::chart::Series) -> Option<(Rgba, f
 /// (not waterfalls, which are never read from a `<c:barChart>`). Pattern fills draw as patterns and
 /// `a:noFill` leaves the bar empty, as in PowerPoint.
 fn bar_paint(ctx: &Ctx, c: &Chart, si: usize, pi: usize, s: &deckcraft_model::chart::Series, fills: Option<&HashMap<usize, &Fill>>) -> Paint {
+    if let Some(color) = c.element_style(ChartElement::Point { series: si, point: pi }).and_then(|style| style.color.as_ref()) {
+        return Paint::Color(ctx.color(color, None));
+    }
     if let Some(f) = fills.and_then(|m| m.get(&pi)) {
         return paint_of(ctx, Some(*f), series_fill(ctx, c, si, Some(s)));
+    }
+    if let Some(color) = c.element_style(ChartElement::Series { series: si }).and_then(|style| style.color.as_ref()) {
+        return Paint::Color(ctx.color(color, None));
     }
     if c.vary_colors && c.series.len() == 1 && s.fill.is_none() && c.kind != ChartType::Waterfall {
         return Paint::Color(series_color(ctx, c, pi));
@@ -115,6 +129,9 @@ fn bar_paint(ctx: &Ctx, c: &Chart, si: usize, pi: usize, s: &deckcraft_model::ch
 
 /// Colour of pie slice `i`: its `<c:dPt>` solid fill, else the palette's. Slices and legend keys share it.
 fn pie_slice_color(ctx: &Ctx, c: &Chart, s: Option<&deckcraft_model::chart::Series>, i: usize) -> Rgba {
+    if let Some(color) = c.element_style(ChartElement::Point { series: 0, point: i }).and_then(|style| style.color.as_ref()) {
+        return ctx.color(color, None);
+    }
     s.and_then(|s| s.point_fills.iter().find(|(k, _)| *k == i))
         .and_then(|(_, f)| if let Fill::Solid { color: cc } = f { Some(ctx.color(cc, None)) } else { None })
         .unwrap_or_else(|| series_color(ctx, c, i))
@@ -152,6 +169,9 @@ pub(crate) fn smooth_path(pts: &[Point]) -> BezPath {
 /// A line series' colour: its line's own (where PowerPoint keeps it), else its fill's, else the
 /// palette's.
 pub(crate) fn series_line(ctx: &Ctx, c: &Chart, i: usize, s: &deckcraft_model::chart::Series) -> Rgba {
+    if let Some(color) = c.element_style(ChartElement::Series { series: i }).and_then(|style| style.color.as_ref()) {
+        return ctx.color(color, None);
+    }
     match s.line.as_ref().and_then(|l| l.fill.as_ref()) {
         Some(Fill::Solid { color: cc }) => ctx.color(cc, None),
         _ => series_fill(ctx, c, i, Some(s)),
@@ -181,6 +201,19 @@ pub(crate) struct LabelStyle {
 }
 
 pub(crate) fn label(ctx: &mut RenderContext, rctx: &Ctx, m: Affine, text: &str, r: Rect, style: LabelStyle) {
+    styled_label(ctx, rctx, m, text, r, style, None, None);
+}
+
+fn styled_label(
+    ctx: &mut RenderContext,
+    rctx: &Ctx,
+    m: Affine,
+    text: &str,
+    r: Rect,
+    style: LabelStyle,
+    font: Option<&str>,
+    selection: Option<(Edit<'_>, ChartElement)>,
+) {
     let LabelStyle { size, align, anchor, col, bold } = style;
     let mut body = TextBody::from_text(text);
     body.body.inset_l = Some(0.0);
@@ -198,17 +231,24 @@ pub(crate) fn label(ctx: &mut RenderContext, rctx: &Ctx, m: Affine, text: &str, 
             run.props.size = Some(size);
             run.props.bold = Some(bold);
             run.props.fill = Some(Fill::solid(ColorRef::rgb(col)));
+            run.props.font = font.map(str::to_owned);
         }
     }
     let tmp = Shape { text: Some(body.clone()), ..Default::default() };
-    crate::draw_text(
-        ctx,
+    let layout = deckcraft_text::layout(
         rctx,
         &tmp,
         &body,
-        m,
         &deckcraft_text::Opts { rect: r, fields: &deckcraft_text::NoFields, prompt_color: None, no_shrink: false },
     );
+    if let Some((edit, element)) = selection.filter(|(edit, _)| edit.capture.is_some()) {
+        let text_transform = crate::text_transform(m, r, layout.rotation);
+        for line in layout.lines.iter().filter(|line| line.extent.0 < line.extent.1) {
+            let bounds = Rect::new(line.extent.0, line.top, line.extent.1, line.bottom);
+            edit.rect(element, text_transform.transform_rect_bbox(bounds), None);
+        }
+    }
+    crate::draw_layout(ctx, &layout, r, m);
 }
 
 fn fmt_num(v: f64) -> String {
@@ -288,19 +328,31 @@ fn cells_over_budget(categories: usize, series: usize) -> bool {
 }
 
 pub fn draw(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, w: f64, h: f64) {
+    draw_chart(ctx, rctx, c, m, w, h, None);
+}
+
+pub fn edit_layout(rctx: &Ctx, c: &Chart, width: f64, height: f64) -> ChartEditLayout {
+    let capture = RefCell::new(ChartEditLayout::default());
+    let mut ctx = RenderContext::new_with(1, 1, vello_cpu::RenderSettings { num_threads: 0, ..Default::default() });
+    draw_chart(&mut ctx, rctx, c, Affine::IDENTITY, width, height, Some(&capture));
+    capture.into_inner()
+}
+
+fn draw_chart(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, w: f64, h: f64, capture: Option<&RefCell<ChartEditLayout>>) {
     if over_cell_budget(c) {
         return;
     }
+    let edit = Edit { chart: c, capture, transform: m };
     match c.kind {
         // Histograms and Pareto charts are drawn as the column (and line) chart of their bins.
         ChartType::Histogram | ChartType::Pareto => {
-            draw_inner(ctx, rctx, &c.histogram_view(), ChartFrame { transform: m, width: w, height: h, boxes: None })
+            draw_inner(ctx, rctx, &c.histogram_view(), ChartFrame { transform: m, width: w, height: h, boxes: None, edit, synthetic: true })
         }
         ChartType::BoxWhisker => {
             let (view, boxes) = crate::chartex::box_view(c);
-            draw_inner(ctx, rctx, &view, ChartFrame { transform: m, width: w, height: h, boxes: Some(&boxes) });
+            draw_inner(ctx, rctx, &view, ChartFrame { transform: m, width: w, height: h, boxes: Some(&boxes), edit, synthetic: true });
         }
-        _ => draw_inner(ctx, rctx, c, ChartFrame { transform: m, width: w, height: h, boxes: None }),
+        _ => draw_inner(ctx, rctx, c, ChartFrame { transform: m, width: w, height: h, boxes: None, edit, synthetic: false }),
     }
 }
 
@@ -309,6 +361,8 @@ struct ChartFrame<'a> {
     width: f64,
     height: f64,
     boxes: Option<&'a crate::chartex::Boxes>,
+    edit: Edit<'a>,
+    synthetic: bool,
 }
 
 /// PowerPoint's default chart text colour: `tx1` with `lumMod` 65000 and `lumOff` 35000, which
@@ -319,36 +373,29 @@ pub fn default_text_color() -> ColorRef {
 }
 
 fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<'_>) {
-    let ChartFrame { transform: m, width: w, height: h, boxes } = frame;
+    let ChartFrame { transform: m, width: w, height: h, boxes, edit, synthetic } = frame;
     // Text without a colour of its own takes PowerPoint's default, the theme's text colour at
     // lumMod 65 % / lumOff 35 % (595959 on a light theme, light grey on a dark one), so a chart
     // on a dark theme is readable (a fixed grey used to vanish there).
     let text_col = rctx.color(c.text_color.as_ref().unwrap_or(&default_text_color()), None);
     let grid_col = Rgba::rgb(0xD9, 0xD9, 0xD9);
-    if let Some(f) = &c.chart_fill {
-        crate::paint::fill_path(
-            ctx,
-            rctx,
-            f,
-            None,
-            &Rect::new(0.0, 0.0, w, h).to_path(0.1),
-            Rect::new(0.0, 0.0, w, h),
-            m,
-            deckcraft_geom::preset::FillMode::Norm,
-            1.0,
-            rctx.pres,
-        );
+    let chart_area = Rect::new(0.0, 0.0, w, h);
+    edit.rect(ChartElement::ChartArea, chart_area, None);
+    let chart_fill = edit.style(ChartElement::ChartArea).and_then(|style| style.color.clone()).map(Fill::solid);
+    if let Some(f) = chart_fill.as_ref().or(c.chart_fill.as_ref()) {
+        crate::paint::fill_path(ctx, rctx, f, None, &chart_area.to_path(0.1), chart_area, m, deckcraft_geom::preset::FillMode::Norm, 1.0, rctx.pres);
     }
     // The file's text sizes when it has them (PowerPoint draws chart text at them); otherwise a size
     // that suits the chart.
     let base = c.text_size.unwrap_or_else(|| (h.min(w) / 22.0).clamp(7.0, 18.0));
-    let title_size = c.title_size.unwrap_or(base * 1.4);
+    let title_size = edit.size(ChartElement::Title, c.title_size.unwrap_or(base * 1.4));
     let mut area = Rect::new(w * 0.04, h * 0.04, w * 0.96, h * 0.96);
     if let Some(t) = &c.title {
-        label(
+        edit.label(
             ctx,
             rctx,
             m,
+            ChartElement::Title,
             t,
             Rect::new(0.0, area.y0, w, area.y0 + title_size * 1.3),
             LabelStyle { size: title_size, align: Align::Center, anchor: Anchor::Top, col: text_col, bold: false },
@@ -360,33 +407,40 @@ fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<
     let waterfall = c.kind == ChartType::Waterfall;
     // Each legend entry: its name, its key's paint and the key's outline.
     let legend_items = build_legend_items(rctx, c, pie, waterfall);
-    area = draw_legend(ctx, &LegendDraw { rctx, chart: c, transform: m, items: &legend_items, base, text_color: text_col, width: w }, area);
+    area = draw_legend(ctx, &LegendDraw { rctx, chart: c, transform: m, items: &legend_items, base, text_color: text_col, width: w, edit }, area);
     if pie {
-        draw_pie(ctx, rctx, c, m, area, base, text_col);
+        draw_pie(ctx, rctx, c, m, area, base, text_col, edit);
         return;
     }
     if matches!(c.kind, ChartType::Funnel | ChartType::Treemap | ChartType::Sunburst | ChartType::RegionMap) {
-        crate::chartex::draw(ctx, rctx, c, m, area, base, text_col);
+        crate::chartex::draw(ctx, rctx, c, m, area, base, text_col, edit);
         return;
     }
     if matches!(c.kind, ChartType::Radar | ChartType::FilledRadar) {
-        crate::radar::draw(ctx, rctx, c, m, area, base, text_col);
+        crate::radar::draw(ctx, rctx, c, m, area, base, text_col, edit);
         return;
     }
     let combo = c.kind == ChartType::Combo;
     // Bars are drawn first and lines over them; a combo chart has both.
     let bar_kind = c.series.iter().map(|s| c.series_kind(s)).find(|k| k.is_bar_like());
     let horiz = if combo { bar_kind.is_some_and(ChartType::horizontal) } else { c.kind.horizontal() };
-    area = draw_axis_titles(ctx, rctx, &AxisTitleDrawing { chart: c, transform: m, base, text_color: text_col, horiz }, area);
+    area = draw_axis_titles(ctx, rctx, &AxisTitleDrawing { chart: c, transform: m, base, text_color: text_col, horiz, edit }, area);
+    if matches!(c.kind, ChartType::PercentMekko | ChartType::BarMekko) {
+        draw_mekko(ctx, rctx, c, m, area, base, text_col, edit);
+        return;
+    }
     // As many major units as the value axis has room for labels (PowerPoint's automatic unit).
     let axis_len = if horiz { area.width() - base * 4.5 } else { area.height() - base * 1.8 };
     let max_intervals = (axis_len / if horiz { base * 6.0 } else { base * 1.9 }).floor().clamp(2.0, 12.0) as usize;
     // A logarithmic axis is scaled in exponents of its base.
     let log = c.log_axis_scale(max_intervals).map(|sc| (c.y_log_base.unwrap_or(10.0), sc));
+    let primary_scale = c.axis_scale(false, max_intervals);
     let (min, max, step) = match log {
         Some((_, sc)) => sc,
-        None => c.axis_scale(false, max_intervals).unwrap_or_else(|| axis_scale(0.0, 1.0, None, None, None, max_intervals, true)),
+        None => primary_scale.unwrap_or_else(|| axis_scale(0.0, 1.0, None, None, None, max_intervals, true)),
     };
+    let axis_break = primary_scale.and_then(|_| annotations::BrokenAxis::new(c, min, max));
+    let step = axis_break.map_or(step, |axis| axis.tick_step(c, max_intervals));
     let to_e = |v: f64| match log {
         Some((b, _)) => v.max(f64::MIN_POSITIVE).log(b).max(min - 1.0),
         None => v,
@@ -395,7 +449,8 @@ fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<
     let second = if horiz { None } else { c.axis_scale(true, max_intervals) };
     let ticks = axis_ticks;
     // Label gutters as wide as the longest value label.
-    let primary_ticks: Vec<f64> = ticks((min, max, step)).map(|k| log.map_or(k, |(b, _)| b.powf(k))).collect();
+    let primary_ticks: Vec<f64> =
+        axis_break.map_or_else(|| ticks((min, max, step)).map(|k| log.map_or(k, |(b, _)| b.powf(k))).collect(), |axis| axis.tick_values(step, false));
     let label_w = |sec: bool, sc: (f64, f64, f64)| {
         let vals: Vec<f64> = if sec { ticks(sc).collect() } else { primary_ticks.clone() };
         vals.iter().map(|v| c.axis_label(sec, *v).chars().count()).max().unwrap_or(1) as f64 * base * 0.55 + base * 0.6
@@ -413,16 +468,37 @@ fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<
     } else {
         Rect::new(area.x0 + gutter, area.y0, area.x1 - gutter_r, area.y1 - base * 1.8)
     };
-    if let Some(f) = &c.plot_fill {
+    edit.rect(ChartElement::PlotArea, plot, None);
+    let plot_fill = edit.style(ChartElement::PlotArea).and_then(|style| style.color.clone()).map(Fill::solid);
+    if let Some(f) = plot_fill.as_ref().or(c.plot_fill.as_ref()) {
         crate::paint::fill_path(ctx, rctx, f, None, &plot.to_path(0.1), plot, m, deckcraft_geom::preset::FillMode::Norm, 1.0, rctx.pres);
     }
     let span = positive_span(max - min);
+    let value_length = if horiz { plot.width() } else { plot.height() };
+    let primary_drag = ValueScale { min, max, log: log.map(|(base, _)| base), broken: axis_break, length: value_length, horizontal: horiz };
+    let secondary_drag = second.map(|(min, max, _)| ValueScale { min, max, log: None, broken: None, length: plot.height(), horizontal: false });
+    let at_fraction = |fraction: f64| if horiz { plot.x0 + fraction * value_length } else { plot.y1 - fraction * value_length };
     // Values past the axis limits (fixed ones, or zero on an axis that starts above it) stop at
     // the plot's edge.
     let to_v = |v: f64| {
         let v = to_e(v).max(min).min(max);
-        if horiz { plot.x0 + (v - min) / span * plot.width() } else { plot.y1 - (v - min) / span * plot.height() }
+        at_fraction(axis_break.map_or((v - min) / span, |axis| axis.fraction(v, value_length)))
     };
+    if c.supports_annotations()
+        && let Some(capture) = edit.capture
+    {
+        let ticks = primary_ticks
+            .iter()
+            .filter(|_| !c.y_hidden)
+            .map(|&value| {
+                let pixel = if horiz { Point::new(to_v(value), plot.y1) } else { Point::new(plot.x0, to_v(value)) };
+                (value, pixel)
+            })
+            .collect();
+        let bounds = log.map_or((min, max), |(base, _)| (base.powf(min), base.powf(max)));
+        capture.borrow_mut().value_axis = Some(ChartAnnotationAxis { plot, horizontal: horiz, bounds, ticks });
+    }
+    let visible_value = |v| axis_break.is_none_or(|axis| axis.visible(v));
     // A series' value as a position on its own axis.
     let to_axis = |sec: bool, v: f64| match (sec, second) {
         (true, Some((min2, max2, _))) => plot.y1 - (v.max(min2).min(max2) - min2) / positive_span(max2 - min2) * plot.height(),
@@ -448,9 +524,12 @@ fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<
             second,
             to_v: &to_v,
             to_axis: &to_axis,
+            axis_break,
+            edit,
         },
     );
-    let ncat = c.categories.len().max(c.series.iter().map(|s| s.values.len()).max().unwrap_or(0)).max(1);
+    let series_categories = c.series.iter().take(if waterfall { 1 } else { c.series.len() }).map(|s| s.values.len()).max().unwrap_or(0);
+    let ncat = c.categories.len().max(series_categories).max(1);
     // Forecast reserves empty category slots so the line can run past the data. Charts with no
     // forecast keep the old band.
     let (back, fwd) = forecast_pad(c);
@@ -467,16 +546,36 @@ fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<
     let to_x = |v: f64| xscale.map(|(lo, hi, _)| plot.x0 + (v - lo) / positive_span(hi - lo) * plot.width());
     draw_category_labels(
         ctx,
-        &CategoryLabelDrawing { rctx, chart: c, transform: m, area, plot, horiz, band, slot: &slot, xscale, base, text_color: text_col },
+        &CategoryLabelDrawing {
+            rctx,
+            chart: c,
+            transform: m,
+            area,
+            plot,
+            horiz,
+            band,
+            slot: &slot,
+            xscale,
+            base,
+            text_color: text_col,
+            edit,
+            synthetic,
+        },
     );
     if let Some(b) = boxes {
         crate::chartex::draw_boxes(ctx, rctx, c, b, m, plot, band, horiz, &to_v);
         return;
     }
+    let zero_value = clamp_soft(0.0, min, max);
     let zero = match log {
         Some((b, _)) => to_v(b.powf(min)),
-        None => to_v(clamp_soft(0.0, min, max)),
+        None => to_v(zero_value),
     };
+    let mut chart_marks = annotations::PlottedPoints::new(c);
+    if let Some(axis) = axis_break {
+        ctx.set_transform(m);
+        ctx.push_clip_layer(&axis.clip(plot, Rect::new(0.0, 0.0, w, h), horiz));
+    }
     // Error bars, drawn over every series: (position across the value axis, from, to, cap length, cap).
     let mut err_marks = draw_bars(
         ctx,
@@ -495,7 +594,14 @@ fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<
             to_axis: &to_axis,
             base,
             text_color: text_col,
+            visible_value: &visible_value,
+            edit,
+            synthetic,
+            primary_drag,
+            secondary_drag,
+            axis_break,
         },
+        &mut chart_marks,
     );
     // A stock chart's high-low lines and up/down bars (or close dashes) stand in for its series.
     if c.kind == ChartType::Stock {
@@ -519,7 +625,14 @@ fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<
             base,
             text_color: text_col,
             error_marks: &mut err_marks,
+            visible_value: &visible_value,
+            axis_break,
+            edit,
+            synthetic,
+            primary_drag,
+            secondary_drag,
         },
+        &mut chart_marks,
     );
     // A category position (0-based, fractional) as a slot, the way `slot` places the bars.
     let slot_at = |x: f64| if backwards { ncat as f64 - 1.0 - x + fwd } else { x + back };
@@ -543,19 +656,163 @@ fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<
         ctx.set_stroke(kurbo::Stroke::new(0.75));
         ctx.stroke_path(&p);
     }
+    let mark_drawing = annotations::MarkDrawing {
+        chart: c,
+        rctx,
+        plot,
+        horiz,
+        to_v: &to_v,
+        visible_value: &visible_value,
+        transform: m,
+        base,
+        ink: text_col,
+        edit,
+        axis_break,
+    };
+    let value_bounds = log.map_or((min, max), |(b, _)| (b.powf(min), b.powf(max)));
+    let mark_labels = annotations::draw_marks(ctx, &mark_drawing, &chart_marks, value_bounds);
+    if axis_break.is_some() {
+        ctx.pop_layer();
+    }
     // Axis line.
+    let axis_zero = if visible_value(zero_value) { zero } else { to_v(min) };
     let mut ax = BezPath::new();
     if horiz {
-        ax.move_to((zero, plot.y0));
-        ax.line_to((zero, plot.y1));
+        ax.move_to((axis_zero, plot.y0));
+        ax.line_to((axis_zero, plot.y1));
     } else {
-        ax.move_to((plot.x0, zero));
-        ax.line_to((plot.x1, zero));
+        ax.move_to((plot.x0, axis_zero));
+        ax.line_to((plot.x1, axis_zero));
     }
     ctx.set_transform(m);
-    ctx.set_paint(color(Rgba::rgb(0xBF, 0xBF, 0xBF), 1.0));
+    ctx.set_paint(color(edit.ink(rctx, ChartElement::CategoryAxis, Rgba::rgb(0xBF, 0xBF, 0xBF)), 1.0));
     ctx.set_stroke(kurbo::Stroke::new(0.75));
     ctx.stroke_path(&ax);
+    edit.stroke(ChartElement::CategoryAxis, &ax, 0.75, None);
+    if let Some(axis) = axis_break {
+        axis.draw_mark(ctx, rctx, edit, plot, horiz, text_col);
+    }
+    annotations::draw_labels(ctx, rctx, &mark_drawing, mark_labels);
+}
+
+fn draw_mekko(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64, text_col: Rgba, edit: Edit<'_>) {
+    let Ok(layout) = c.mekko_layout() else { return };
+    let percent = c.kind == ChartType::PercentMekko;
+    let max =
+        if percent { 1.0 } else { c.y_max.filter(|value| value.is_finite() && *value > 0.0).unwrap_or(layout.max_height).max(f64::MIN_POSITIVE) };
+    let plot = Rect::new(area.x0 + base * 4.2, area.y0 + base * 0.5, area.x1 - base * 0.5, area.y1 - base * 2.1);
+    if plot.width() <= 0.0 || plot.height() <= 0.0 {
+        return;
+    }
+    edit.rect(ChartElement::PlotArea, plot, None);
+    let fill = edit.style(ChartElement::PlotArea).and_then(|style| style.color.clone()).map(Fill::solid);
+    if let Some(fill) = fill.as_ref().or(c.plot_fill.as_ref()) {
+        crate::paint::fill_path(ctx, rctx, fill, None, &plot.to_path(0.1), plot, m, deckcraft_geom::preset::FillMode::Norm, 1.0, rctx.pres);
+    }
+    let ticks = if percent {
+        vec![0.0, 0.25, 0.5, 0.75, 1.0]
+    } else {
+        let (_, hi, step) = axis_scale(0.0, max, c.y_min, c.y_max, c.y_major, 4, true);
+        axis_ticks((0.0, hi, step)).collect::<Vec<_>>()
+    };
+    for value in ticks {
+        let y = plot.y1 - (value / max).clamp(0.0, 1.0) * plot.height();
+        edit.label(
+            ctx,
+            rctx,
+            m,
+            ChartElement::ValueAxis { secondary: false },
+            &c.axis_label(false, value),
+            Rect::new(area.x0, y - base, plot.x0 - base * 0.35, y + base),
+            LabelStyle { size: base, align: Align::Right, anchor: Anchor::Middle, col: text_col, bold: false },
+        );
+        if c.gridlines {
+            let mut line = BezPath::new();
+            line.move_to((plot.x0, y));
+            line.line_to((plot.x1, y));
+            ctx.set_transform(m);
+            let grid = ChartElement::Gridlines;
+            let width = edit.size(grid, 0.65).clamp(0.25, 20.0);
+            ctx.set_paint(color(edit.ink(rctx, grid, Rgba::rgb(0xD9, 0xD9, 0xD9)), 1.0));
+            ctx.set_stroke(kurbo::Stroke::new(width));
+            ctx.stroke_path(&line);
+            edit.stroke(grid, &line, width, None);
+        }
+    }
+    let point_fills: Vec<HashMap<_, _>> =
+        c.series.iter().map(|series| series.point_fills.iter().map(|(index, fill)| (*index, fill)).collect()).collect();
+    for (category_index, category) in layout.categories.iter().enumerate() {
+        let (x0, x1) = if c.cat_reversed {
+            (plot.x1 - category.x_end * plot.width(), plot.x1 - category.x_start * plot.width())
+        } else {
+            (plot.x0 + category.x_start * plot.width(), plot.x0 + category.x_end * plot.width())
+        };
+        let category_name = c.categories.get(category_index).map(String::as_str).unwrap_or("");
+        edit.label_with_parent(
+            ctx,
+            rctx,
+            m,
+            ChartElement::CategoryLabel { index: category_index },
+            Some(ChartElement::CategoryAxis),
+            category_name,
+            Rect::new(x0, plot.y1 + base * 0.15, x1, area.y1),
+            LabelStyle { size: base, align: Align::Center, anchor: Anchor::Top, col: text_col, bold: false },
+        );
+        for (series_index, (start, end)) in category.segments.iter().enumerate() {
+            let y0 = plot.y1 - (end / max).clamp(0.0, 1.0) * plot.height();
+            let y1 = plot.y1 - (start / max).clamp(0.0, 1.0) * plot.height();
+            let rect = Rect::new(x0, y0, x1, y1);
+            let Some(series) = c.series.get(series_index) else { continue };
+            let point = ChartElement::Point { series: series_index, point: category_index };
+            let series_element = ChartElement::Series { series: series_index };
+            let paint = edit
+                .style(point)
+                .and_then(|style| style.color.as_ref())
+                .or_else(|| edit.style(series_element).and_then(|style| style.color.as_ref()))
+                .map_or_else(
+                    || bar_paint(rctx, c, series_index, category_index, series, point_fills.get(series_index)),
+                    |color| Paint::Color(rctx.color(color, None)),
+                );
+            fill_with(ctx, &paint, rect, m);
+            if rect.area() > 0.0 {
+                let drag_scale = ValueScale { min: 0.0, max, log: None, broken: None, length: plot.height(), horizontal: false };
+                let drag = (!percent).then(|| series.values.get(category_index).copied().flatten().and_then(|v| drag_scale.drag(v, *end))).flatten();
+                edit.rect(point, rect, drag);
+            }
+            if let Some((outline, width)) = bar_outline(rctx, series).filter(|(_, width)| *width > 0.0) {
+                ctx.set_transform(m);
+                ctx.set_paint(color(outline, 1.0));
+                ctx.set_stroke(kurbo::Stroke::new(width));
+                ctx.stroke_path(&rect.to_path(0.1));
+            }
+            if c.series_data_labels(series) && rect.width() > base * 1.8 && rect.height() > base * 1.4 {
+                let value = end - start;
+                let label_text = if percent { c.axis_label(false, value) } else { c.data_label(series, value) };
+                edit.label(
+                    ctx,
+                    rctx,
+                    m,
+                    ChartElement::DataLabel { series: series_index, point: category_index },
+                    &label_text,
+                    rect,
+                    LabelStyle { size: base.min(rect.height() * 0.65), align: Align::Center, anchor: Anchor::Middle, col: Rgba::WHITE, bold: false },
+                );
+            }
+        }
+    }
+    ctx.set_transform(m);
+    ctx.set_stroke(kurbo::Stroke::new(0.75));
+    for (from, to, axis) in [
+        ((plot.x0, plot.y0), (plot.x0, plot.y1), ChartElement::ValueAxis { secondary: false }),
+        ((plot.x0, plot.y1), (plot.x1, plot.y1), ChartElement::CategoryAxis),
+    ] {
+        let mut path = BezPath::new();
+        path.move_to(from);
+        path.line_to(to);
+        ctx.set_paint(color(edit.ink(rctx, axis, Rgba::rgb(0xBF, 0xBF, 0xBF)), 1.0));
+        ctx.stroke_path(&path);
+        edit.stroke(axis, &path, 0.75, None);
+    }
 }
 
 struct LegendDraw<'a, 'ctx> {
@@ -566,6 +823,7 @@ struct LegendDraw<'a, 'ctx> {
     base: f64,
     text_color: Rgba,
     width: f64,
+    edit: Edit<'a>,
 }
 
 fn draw_legend(ctx: &mut RenderContext, draw: &LegendDraw<'_, '_>, mut area: Rect) -> Rect {
@@ -576,6 +834,7 @@ fn draw_legend(ctx: &mut RenderContext, draw: &LegendDraw<'_, '_>, mut area: Rec
     let base = draw.base;
     let text_col = draw.text_color;
     let width = draw.width;
+    let edit = draw.edit;
     let Some(pos) = c.legend.as_ref().filter(|_| !legend_items.is_empty()) else { return area };
     let vertical = matches!(pos.as_str(), "l" | "r" | "tr");
     // Each entry's text: its own size, weight and colour (`c:legendEntry`) over the legend's.
@@ -584,6 +843,7 @@ fn draw_legend(ctx: &mut RenderContext, draw: &LegendDraw<'_, '_>, mut area: Rec
         .map(|i| {
             let e = own(i);
             let size = e.and_then(|e| e.size).filter(|v| v.is_finite() && *v > 0.0).map_or(base, |v| v.min(400.0));
+            let size = edit.size(ChartElement::LegendEntry { index: i }, edit.size(ChartElement::Legend, size));
             let col = e.and_then(|e| e.color.as_ref()).map_or(text_col, |cr| rctx.color(cr, None));
             (size, e.and_then(|e| e.bold).unwrap_or(false), col)
         })
@@ -596,11 +856,24 @@ fn draw_legend(ctx: &mut RenderContext, draw: &LegendDraw<'_, '_>, mut area: Rec
         (item_ws.iter().sum::<f64>().min(width * 0.9), tallest * 1.4)
     };
     let (origin, plot_area) = legend_layout(pos, size, area, base, c.legend_overlay);
+    let origin = origin + edit.offset(ChartElement::Legend);
+    edit.rect(ChartElement::Legend, Rect::new(origin.x - 2.0, origin.y - 2.0, origin.x + size.0 + 2.0, origin.y + size.1 + 2.0), None);
     area = plot_area;
     let (mut x, mut y) = (origin.x, origin.y);
-    for ((name, paint, outline), (sz, bold, col)) in legend_items.iter().zip(&styles) {
+    for (index, ((name, paint, outline), (sz, bold, col))) in legend_items.iter().zip(&styles).enumerate() {
         let (sz, bold, col) = (*sz, *bold, *col);
         let key = Rect::new(x, y + sz * 0.3, x + sz * 0.7, y + sz);
+        let element = ChartElement::LegendEntry { index };
+        let key_offset = edit.offset(element);
+        let key = key + key_offset;
+        // The key selects its plotted mark where the legend corresponds to source data.
+        let key_element = match c.kind {
+            ChartType::Pie | ChartType::Doughnut => ChartElement::Point { series: 0, point: index },
+            ChartType::Waterfall | ChartType::Treemap | ChartType::Sunburst => element,
+            _ if c.series.get(index).is_some() => ChartElement::Series { series: index },
+            _ => element,
+        };
+        edit.rect(key_element, key, None);
         fill_with(ctx, paint, key, m);
         if let Some((oc, ow)) = outline.filter(|o| o.1 > 0.0) {
             ctx.set_transform(m);
@@ -609,10 +882,12 @@ fn draw_legend(ctx: &mut RenderContext, draw: &LegendDraw<'_, '_>, mut area: Rec
             ctx.stroke_path(&key.to_path(0.1));
         }
         let tw = name.chars().count() as f64 * sz * 0.55 + sz;
-        label(
+        edit.label_with_parent(
             ctx,
             rctx,
             m,
+            element,
+            Some(ChartElement::Legend),
             name,
             Rect::new(x + sz, y, x + sz + tw, y + sz * 1.3),
             LabelStyle { size: sz, align: Align::Left, anchor: Anchor::Middle, col, bold },
@@ -643,7 +918,8 @@ fn build_legend_items(rctx: &Ctx, c: &Chart, pie: bool, waterfall: bool) -> Vec<
             .enumerate()
             .map(|(i, s)| {
                 let k = c.series_kind(s);
-                let line = !k.is_bar_like() && !matches!(k, ChartType::Area | ChartType::StackedArea | ChartType::FilledRadar);
+                let line =
+                    !k.is_bar_like() && !matches!(k, ChartType::Area | ChartType::StackedArea | ChartType::PercentArea | ChartType::FilledRadar);
                 if matches!(k, ChartType::Line | ChartType::LineMarkers | ChartType::StackedLine | ChartType::Radar) {
                     let lw = s.line.as_ref().and_then(|l| l.width).filter(|w| w.is_finite() && *w > 0.0).unwrap_or(2.25).clamp(0.25, 20.0);
                     (
@@ -686,6 +962,8 @@ struct GridlineDrawing<'a, 'ctx> {
     second: Option<(f64, f64, f64)>,
     to_v: &'a dyn Fn(f64) -> f64,
     to_axis: &'a dyn Fn(bool, f64) -> f64,
+    axis_break: Option<annotations::BrokenAxis>,
+    edit: Edit<'a>,
 }
 
 fn draw_gridlines(ctx: &mut RenderContext, draw: &GridlineDrawing<'_, '_>) {
@@ -697,7 +975,9 @@ fn draw_gridlines(ctx: &mut RenderContext, draw: &GridlineDrawing<'_, '_>) {
     let horiz = draw.horiz;
     let base = draw.base;
     let text_col = draw.text_color;
-    let grid_col = draw.grid_color;
+    let edit = draw.edit;
+    let grid_col = edit.ink(rctx, ChartElement::Gridlines, draw.grid_color);
+    let grid_width = edit.size(ChartElement::Gridlines, 0.75).min(20.0);
     let min = draw.min;
     let max = draw.max;
     let step = draw.step;
@@ -709,13 +989,18 @@ fn draw_gridlines(ctx: &mut RenderContext, draw: &GridlineDrawing<'_, '_>) {
     let ticks = axis_ticks;
     // Minor gridlines, under the major ones: five to a major unit.
     if c.minor_gridlines {
-        let minor = step / 5.0;
-        let n = if minor > 0.0 { (((max - min) / minor).round() as i64).clamp(1, 500) } else { 1 };
+        let values = draw.axis_break.map_or_else(
+            || {
+                let minor = step / 5.0;
+                let n = if minor > 0.0 { (((max - min) / minor).round() as i64).clamp(1, 500) } else { 1 };
+                // On a logarithmic axis these axis limits and steps are exponents of the base.
+                (0..=n).filter(|k| k % 5 != 0).map(|k| min + k as f64 * minor).map(|e| log.map_or(e, |(b, _)| b.powf(e))).collect()
+            },
+            |axis| axis.tick_values(step, true),
+        );
         let mut g = BezPath::new();
-        for k in (0..=n).filter(|k| k % 5 != 0) {
-            // On a logarithmic axis `min`, `max` and `step` are exponents of the base.
-            let e = min + k as f64 * minor;
-            let pos = to_v(log.map_or(e, |(b, _)| b.powf(e)));
+        for value in values {
+            let pos = to_v(value);
             if horiz {
                 g.move_to((pos, plot.y0));
                 g.line_to((pos, plot.y1));
@@ -725,22 +1010,33 @@ fn draw_gridlines(ctx: &mut RenderContext, draw: &GridlineDrawing<'_, '_>) {
             }
         }
         ctx.set_transform(m);
-        ctx.set_paint(color(Rgba::rgb(0xF2, 0xF2, 0xF2), 1.0));
-        ctx.set_stroke(kurbo::Stroke::new(0.75));
+        ctx.set_paint(color(edit.ink(rctx, ChartElement::Gridlines, Rgba::rgb(0xF2, 0xF2, 0xF2)), 1.0));
+        ctx.set_stroke(kurbo::Stroke::new(grid_width));
         ctx.stroke_path(&g);
+        edit.stroke(ChartElement::Gridlines, &g, grid_width, None);
     }
-    // Gridlines and value labels.
+    // Gridlines and value labels. The cut can put two readable values close together.
+    let mut last_label = None;
     for &v in primary_ticks {
         let pos = to_v(v);
-        let text = if c.y_hidden { String::new() } else { c.axis_label(false, v) };
+        let mut text = if c.y_hidden { String::new() } else { c.axis_label(false, v) };
+        if draw.axis_break.is_some() && !text.is_empty() {
+            let extent = if horiz { text.chars().count() as f64 * base * 0.28 + 1.0 } else { base * 0.6 };
+            if last_label.is_some_and(|(last, half): (f64, f64)| (pos - last).abs() < half + extent) {
+                text.clear();
+            } else {
+                last_label = Some((pos, extent));
+            }
+        }
         let mut g = BezPath::new();
         if horiz {
             g.move_to((pos, plot.y0));
             g.line_to((pos, plot.y1));
-            label(
+            edit.label(
                 ctx,
                 rctx,
                 m,
+                ChartElement::ValueAxis { secondary: false },
                 &text,
                 Rect::new(pos - 30.0, plot.y1 + 2.0, pos + 30.0, plot.y1 + base * 1.5),
                 LabelStyle { size: base, align: Align::Center, anchor: Anchor::Top, col: text_col, bold: false },
@@ -748,10 +1044,11 @@ fn draw_gridlines(ctx: &mut RenderContext, draw: &GridlineDrawing<'_, '_>) {
         } else {
             g.move_to((plot.x0, pos));
             g.line_to((plot.x1, pos));
-            label(
+            edit.label(
                 ctx,
                 rctx,
                 m,
+                ChartElement::ValueAxis { secondary: false },
                 &text,
                 Rect::new(area.x0, pos - base, plot.x0 - base * 0.4, pos + base),
                 LabelStyle { size: base, align: Align::Right, anchor: Anchor::Middle, col: text_col, bold: false },
@@ -760,18 +1057,20 @@ fn draw_gridlines(ctx: &mut RenderContext, draw: &GridlineDrawing<'_, '_>) {
         if c.gridlines {
             ctx.set_transform(m);
             ctx.set_paint(color(grid_col, 1.0));
-            ctx.set_stroke(kurbo::Stroke::new(0.75));
+            ctx.set_stroke(kurbo::Stroke::new(grid_width));
             ctx.stroke_path(&g);
+            edit.stroke(ChartElement::Gridlines, &g, grid_width, None);
         }
     }
     // The secondary axis' labels, on the right, without gridlines of their own.
     if let Some(sc) = second.filter(|_| !c.y2_hidden) {
         for v in ticks(sc) {
             let pos = to_axis(true, v);
-            label(
+            edit.label(
                 ctx,
                 rctx,
                 m,
+                ChartElement::ValueAxis { secondary: true },
                 &c.axis_label(true, v),
                 Rect::new(plot.x1 + base * 0.4, pos - base, area.x1, pos + base),
                 LabelStyle { size: base, align: Align::Left, anchor: Anchor::Middle, col: text_col, bold: false },
@@ -792,6 +1091,8 @@ struct CategoryLabelDrawing<'a, 'ctx> {
     xscale: Option<(f64, f64, f64)>,
     base: f64,
     text_color: Rgba,
+    edit: Edit<'a>,
+    synthetic: bool,
 }
 
 fn draw_category_labels(ctx: &mut RenderContext, draw: &CategoryLabelDrawing<'_, '_>) {
@@ -806,14 +1107,16 @@ fn draw_category_labels(ctx: &mut RenderContext, draw: &CategoryLabelDrawing<'_,
     let xscale = draw.xscale;
     let base = draw.base;
     let text_col = draw.text_color;
+    let edit = draw.edit;
     let ticks = axis_ticks;
     if let Some(sc) = xscale {
         for v in ticks(sc) {
             let pos = plot.x0 + (v - sc.0) / positive_span(sc.1 - sc.0) * plot.width();
-            label(
+            edit.label(
                 ctx,
                 rctx,
                 m,
+                ChartElement::CategoryAxis,
                 &fmt_num(v),
                 Rect::new(pos - 30.0, plot.y1 + 3.0, pos + 30.0, plot.y1 + base * 1.6),
                 LabelStyle { size: base, align: Align::Center, anchor: Anchor::Top, col: text_col, bold: false },
@@ -823,22 +1126,27 @@ fn draw_category_labels(ctx: &mut RenderContext, draw: &CategoryLabelDrawing<'_,
     // Category labels: wrapped onto two lines when they don't fit their band (long date ranges).
     let wraps = !horiz && c.categories.iter().any(|n| n.chars().count() as f64 * base * 0.5 > band);
     for (i, name) in c.categories.iter().enumerate().filter(|_| xscale.is_none()) {
+        let element = if draw.synthetic { ChartElement::CategoryAxis } else { ChartElement::CategoryLabel { index: i } };
         let mid = if horiz { plot.y0 + band * (slot(i) + 0.5) } else { plot.x0 + band * (slot(i) + 0.5) };
         if horiz {
-            label(
+            edit.label_with_parent(
                 ctx,
                 rctx,
                 m,
+                element,
+                (!draw.synthetic).then_some(ChartElement::CategoryAxis),
                 name,
                 Rect::new(area.x0, mid - base, plot.x0 - base * 0.4, mid + base),
                 LabelStyle { size: base, align: Align::Right, anchor: Anchor::Middle, col: text_col, bold: false },
             );
         } else {
             let text = if wraps { split_label(name) } else { name.clone() };
-            label(
+            edit.label_with_parent(
                 ctx,
                 rctx,
                 m,
+                element,
+                (!draw.synthetic).then_some(ChartElement::CategoryAxis),
                 &text,
                 Rect::new(mid - band / 2.0, plot.y1 + 3.0, mid + band / 2.0, plot.y1 + base * if wraps { 2.8 } else { 1.6 }),
                 LabelStyle { size: base, align: Align::Center, anchor: Anchor::Top, col: text_col, bold: false },
@@ -853,6 +1161,7 @@ struct AxisTitleDrawing<'a> {
     base: f64,
     text_color: Rgba,
     horiz: bool,
+    edit: Edit<'a>,
 }
 
 fn draw_axis_titles(ctx: &mut RenderContext, rctx: &Ctx, draw: &AxisTitleDrawing<'_>, mut area: Rect) -> Rect {
@@ -868,17 +1177,26 @@ fn draw_axis_titles(ctx: &mut RenderContext, rctx: &Ctx, draw: &AxisTitleDrawing
     let band_h = base * 1.6;
     if let Some(t) = bottom_title.filter(|t| !t.is_empty()) {
         let r = Rect::new(area.x0, area.y1 - band_h, area.x1, area.y1);
-        label(ctx, rctx, m, t, r, LabelStyle { size: base, align: Align::Center, anchor: Anchor::Bottom, col: text_col, bold: true });
+        draw.edit.label(
+            ctx,
+            rctx,
+            m,
+            ChartElement::AxisTitle { vertical: false },
+            t,
+            r,
+            LabelStyle { size: base, align: Align::Center, anchor: Anchor::Bottom, col: text_col, bold: true },
+        );
         area.y1 -= band_h + base * 0.3;
     }
     if let Some(t) = left_title.filter(|t| !t.is_empty()) {
         let (cx, cy) = (area.x0 + band_h / 2.0, (area.y0 + area.y1) / 2.0);
         let turned = m * Affine::translate((cx, cy)) * Affine::rotate(-std::f64::consts::FRAC_PI_2);
         let half = area.height() / 2.0;
-        label(
+        draw.edit.label(
             ctx,
             rctx,
             turned,
+            ChartElement::AxisTitle { vertical: true },
             t,
             Rect::new(-half, -band_h / 2.0, half, band_h / 2.0),
             LabelStyle { size: base, align: Align::Center, anchor: Anchor::Middle, col: text_col, bold: true },
@@ -903,6 +1221,12 @@ struct BarDrawing<'a, 'ctx> {
     to_axis: &'a dyn Fn(bool, f64) -> f64,
     base: f64,
     text_color: Rgba,
+    visible_value: &'a dyn Fn(f64) -> bool,
+    edit: Edit<'a>,
+    synthetic: bool,
+    primary_drag: ValueScale,
+    secondary_drag: Option<ValueScale>,
+    axis_break: Option<annotations::BrokenAxis>,
 }
 
 struct LineDrawing<'a, 'ctx> {
@@ -919,9 +1243,15 @@ struct LineDrawing<'a, 'ctx> {
     base: f64,
     text_color: Rgba,
     error_marks: &'a mut Vec<(f64, f64, f64, f64, bool)>,
+    visible_value: &'a dyn Fn(f64) -> bool,
+    axis_break: Option<annotations::BrokenAxis>,
+    edit: Edit<'a>,
+    synthetic: bool,
+    primary_drag: ValueScale,
+    secondary_drag: Option<ValueScale>,
 }
 
-fn draw_lines(ctx: &mut RenderContext, draw: &mut LineDrawing<'_, '_>) {
+fn draw_lines(ctx: &mut RenderContext, draw: &mut LineDrawing<'_, '_>, chart_marks: &mut annotations::PlottedPoints) {
     let c = draw.chart;
     let rctx = draw.rctx;
     let m = draw.transform;
@@ -934,7 +1264,31 @@ fn draw_lines(ctx: &mut RenderContext, draw: &mut LineDrawing<'_, '_>) {
     let zero = draw.zero;
     let base = draw.base;
     let err_marks = &mut draw.error_marks;
+    let edit = draw.edit;
     let mut acc = vec![0.0; ncat];
+    let percent_scales: Vec<(f64, f64)> = (0..ncat)
+        .map(|category| {
+            let largest = c
+                .series
+                .iter()
+                .filter(|series| c.series_kind(series) == ChartType::PercentArea)
+                .filter_map(|series| series.values.get(category).copied().flatten())
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .fold(0.0_f64, f64::max);
+            let scaled_total = if largest > 0.0 {
+                c.series
+                    .iter()
+                    .filter(|series| c.series_kind(series) == ChartType::PercentArea)
+                    .filter_map(|series| series.values.get(category).copied().flatten())
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+                    .map(|value| value / largest)
+                    .sum()
+            } else {
+                0.0
+            };
+            (largest, scaled_total)
+        })
+        .collect();
     for (si, s) in c.series.iter().enumerate() {
         let kind = c.series_kind(s);
         if kind.is_bar_like() || kind == ChartType::Stock {
@@ -942,10 +1296,13 @@ fn draw_lines(ctx: &mut RenderContext, draw: &mut LineDrawing<'_, '_>) {
         }
         let sec = c.on_secondary(s);
         let stacked = kind.stacked();
-        let area_kind = matches!(kind, ChartType::Area | ChartType::StackedArea | ChartType::FilledRadar);
+        let area_kind = matches!(kind, ChartType::Area | ChartType::StackedArea | ChartType::PercentArea | ChartType::FilledRadar);
+        let series_element = ChartElement::Series { series: si };
         let col = if area_kind { series_fill(rctx, c, si, Some(s)) } else { series_line(rctx, c, si, s) };
         let series_stats = s.error_bars.as_ref().map(|_| deckcraft_model::chart::SeriesStats::of(&s.values));
         let mut pts = vec![];
+        let mut broken_pts = vec![];
+        let mut previous = None;
         // Each point's own value (not the stacked total), for its data label.
         let mut values = vec![];
         // Whether the series has any x value, found once rather than per point.
@@ -953,6 +1310,12 @@ fn draw_lines(ctx: &mut RenderContext, draw: &mut LineDrawing<'_, '_>) {
         for i in 0..ncat {
             let Some(v) = s.values.get(i).copied().flatten() else { continue };
             let own = v;
+            let v = if kind == ChartType::PercentArea {
+                let (largest, scaled_total) = percent_scales.get(i).copied().unwrap_or_default();
+                if largest > 0.0 && scaled_total > 0.0 { (v / largest) / scaled_total } else { 0.0 }
+            } else {
+                v
+            };
             let v = if stacked {
                 let base_v = acc.get(i).copied().unwrap_or(0.0);
                 if let Some(a) = acc.get_mut(i) {
@@ -976,33 +1339,71 @@ fn draw_lines(ctx: &mut RenderContext, draw: &mut LineDrawing<'_, '_>) {
             if let Some((lo, hi)) = s.error_bars.as_ref().and_then(|e| series_stats.as_ref().and_then(|st| e.range_in(st, i, v))) {
                 err_marks.push((x, to_axis(sec, lo), to_axis(sec, hi), base * 0.4, s.error_bars.as_ref().is_some_and(|e| e.end_cap)));
             }
-            pts.push(Point::new(x, to_axis(sec, v)));
-            values.push(own);
+            let point = Point::new(x, to_axis(sec, v));
+            if (draw.visible_value)(v) {
+                chart_marks.record(edit, ChartDataAnchor { series: si, category: i, position: point, value: own, axis_value: v, secondary: sec });
+            }
+            if let Some(axis) = draw.axis_break {
+                axis.add_line_point(&mut broken_pts, previous, (x, v), plot, to_axis);
+                previous = Some((x, v));
+            }
+            pts.push(point);
+            values.push((i, own, v, (draw.visible_value)(v)));
         }
         if pts.is_empty() {
             continue;
         }
-        let p = if s.smooth && !area_kind && pts.len() > 2 { smooth_path(&pts) } else { polyline(&pts) };
+        let trace = if draw.axis_break.is_some() { &broken_pts } else { &pts };
+        let p = if draw.axis_break.is_none() && s.smooth && !area_kind && pts.len() > 2 { smooth_path(trace) } else { polyline(trace) };
         ctx.set_transform(m);
         if area_kind {
             let mut a = p.clone();
-            if let (Some(l), Some(f)) = (pts.last(), pts.first()) {
+            if let (Some(l), Some(f)) = (trace.last(), trace.first()) {
                 a.line_to((l.x, zero));
                 a.line_to((f.x, zero));
                 a.close_path();
             }
             ctx.set_paint(color(col, 0.85));
             ctx.fill_path(&a);
+            if !draw.synthetic {
+                if let Some(axis) = draw.axis_break {
+                    let band = plot.inflate(0.0, 2.0);
+                    edit.clipped_stroke(series_element, &p, 3.0, None, Some(axis.visible_rects(plot, band, false)));
+                } else {
+                    edit.fill(series_element, &a, None);
+                }
+            }
         } else if kind != ChartType::Scatter {
-            let lw = s.line.as_ref().and_then(|l| l.width).filter(|w| w.is_finite() && *w > 0.0).unwrap_or(2.25).clamp(0.25, 20.0);
+            let lw = edit
+                .size(series_element, s.line.as_ref().and_then(|l| l.width).filter(|w| w.is_finite() && *w > 0.0).unwrap_or(2.25))
+                .clamp(0.25, 20.0);
             ctx.set_paint(color(col, 1.0));
             ctx.set_stroke(kurbo::Stroke::new(lw).with_join(kurbo::Join::Round).with_caps(kurbo::Cap::Round));
             ctx.stroke_path(&p);
+            if !draw.synthetic {
+                let clip = draw.axis_break.map(|axis| axis.visible_rects(plot, plot.inflate(0.0, 2.0), false));
+                edit.clipped_stroke(series_element, &p, lw, None, clip);
+            }
         }
-        if matches!(kind, ChartType::LineMarkers | ChartType::Scatter | ChartType::Bubble) {
-            ctx.set_paint(color(col, 1.0));
-            for q in &pts {
-                ctx.fill_path(&kurbo::Circle::new(*q, 3.5).to_path(0.1));
+        let normal_marker = matches!(kind, ChartType::LineMarkers | ChartType::Scatter | ChartType::Bubble);
+        let value_scale = if sec { draw.secondary_drag.unwrap_or(draw.primary_drag) } else { draw.primary_drag };
+        for (q, &(i, raw, plotted, _)) in pts.iter().zip(&values).filter(|(_, (_, _, _, visible))| *visible) {
+            let element = ChartElement::Point { series: si, point: i };
+            let draw_marker = normal_marker || edit.style(element).is_some_and(|style| style.color.is_some() || style.size.is_some());
+            let radius = (edit.size(element, 7.0) * 0.5).clamp(0.5, 100.0);
+            let marker = kurbo::Circle::new(*q, radius);
+            if draw_marker {
+                ctx.set_transform(m);
+                ctx.set_paint(color(edit.ink(rctx, element, col), 1.0));
+                ctx.fill_path(&marker.to_path(0.1));
+            }
+            if !draw.synthetic {
+                let drag = (kind != ChartType::PercentArea).then(|| value_scale.drag(raw, plotted)).flatten();
+                if draw_marker {
+                    edit.fill(element, &marker.to_path(0.1), drag);
+                } else {
+                    edit.rect(element, Rect::from_center_size(*q, (3.0, 3.0)), drag);
+                }
             }
         }
         // A line series that asks for value labels (`c:dLbls/c:showVal`) shows each point's value
@@ -1010,12 +1411,14 @@ fn draw_lines(ctx: &mut RenderContext, draw: &mut LineDrawing<'_, '_>) {
         // area), and scatter and bubble series, which also come here, are left as they were.
         if matches!(kind, ChartType::Line | ChartType::LineMarkers | ChartType::StackedLine) && c.series_data_labels(s) {
             let gap = base * 0.3 + 3.5;
-            for (q, v) in pts.iter().zip(&values) {
-                label(
+            for (q, &(i, v, _, _)) in pts.iter().zip(&values).filter(|(_, (_, _, _, visible))| *visible) {
+                let labels_edit = if draw.synthetic { Edit { capture: None, ..edit } } else { edit };
+                labels_edit.label(
                     ctx,
                     rctx,
                     m,
-                    &c.data_label(s, *v),
+                    ChartElement::DataLabel { series: si, point: i },
+                    &c.data_label(s, v),
                     Rect::new(q.x - 40.0, q.y - gap - base * 1.4, q.x + 40.0, q.y - gap),
                     LabelStyle { size: base * 0.9, align: Align::Center, anchor: Anchor::Bottom, col: draw.text_color, bold: false },
                 );
@@ -1024,7 +1427,7 @@ fn draw_lines(ctx: &mut RenderContext, draw: &mut LineDrawing<'_, '_>) {
     }
 }
 
-fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>) -> Vec<(f64, f64, f64, f64, bool)> {
+fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>, chart_marks: &mut annotations::PlottedPoints) -> Vec<(f64, f64, f64, f64, bool)> {
     let c = draw.chart;
     let rctx = draw.rctx;
     let m = draw.transform;
@@ -1039,10 +1442,11 @@ fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>) -> Vec<(f64, f6
     let to_axis = draw.to_axis;
     let base = draw.base;
     let text_col = draw.text_color;
+    let edit = draw.edit;
     let mut err_marks: Vec<(f64, f64, f64, f64, bool)> = vec![];
     if let Some(bk) = bar_kind {
-        let bars: Vec<(usize, &deckcraft_model::chart::Series)> =
-            c.series.iter().enumerate().filter(|(_, s)| c.series_kind(s).is_bar_like()).collect();
+        let bars: Vec<_> =
+            c.series.iter().take(if waterfall { 1 } else { c.series.len() }).enumerate().filter(|(_, s)| c.series_kind(s).is_bar_like()).collect();
         let ns = bars.len().max(1);
         // Gap width and overlap are fractions of one bar's width: a category's band holds its bars
         // (overlapping by `overlap` of a bar between neighbours) plus one gap.
@@ -1077,8 +1481,11 @@ fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>) -> Vec<(f64, f6
                 1.0
             };
             for (bi, (si, s)) in bars.iter().enumerate() {
+                let element = ChartElement::Point { series: *si, point: i };
+                let series_element = ChartElement::Series { series: *si };
                 let sec = c.on_secondary(s);
-                let v = s.values.get(i).copied().flatten().unwrap_or(0.0) / total;
+                let raw_value = s.values.get(i).copied().flatten().unwrap_or(0.0);
+                let v = raw_value / total;
                 let start = band * slot(i) + (band - group) / 2.0 + if stacked { 0.0 } else { step * bi as f64 };
                 let (a, b) = if waterfall {
                     waterfall_bars.get(i).copied().unwrap_or_default()
@@ -1101,6 +1508,29 @@ fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>) -> Vec<(f64, f6
                     Rect::new(plot.x0 + start, to_axis(sec, b), plot.x0 + start + bar, to_axis(sec, a))
                 }
                 .abs();
+                let width = edit.size(element, edit.size(series_element, bar)).clamp(0.25, band.abs().max(0.25));
+                let r = if horiz {
+                    Rect::new(r.x0, r.center().y - width * 0.5, r.x1, r.center().y + width * 0.5)
+                } else {
+                    Rect::new(r.center().x - width * 0.5, r.y0, r.center().x + width * 0.5, r.y1)
+                };
+                let end = if waterfall || v >= 0.0 { b } else { a };
+                if (draw.visible_value)(end) {
+                    let point = if horiz { Point::new(to_v(end), r.center().y) } else { Point::new(r.center().x, to_axis(sec, end)) };
+                    if s.values.get(i).is_some_and(Option::is_some) {
+                        chart_marks.record(
+                            edit,
+                            ChartDataAnchor {
+                                series: *si,
+                                category: i,
+                                position: point,
+                                value: if waterfall { end } else { raw_value },
+                                axis_value: end,
+                                secondary: sec,
+                            },
+                        );
+                    }
+                }
                 // A waterfall colours increases, decreases and totals, and joins each bar's end
                 // to the next bar's start.
                 let paint = if waterfall {
@@ -1111,10 +1541,18 @@ fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>) -> Vec<(f64, f6
                     } else {
                         0
                     };
-                    Paint::Color(series_color(rctx, c, slot))
+                    Paint::Color(edit.ink(rctx, element, edit.ink(rctx, series_element, series_color(rctx, c, slot))))
                 } else {
                     bar_paint(rctx, c, *si, i, s, point_fills.get(bi))
                 };
+                if !draw.synthetic && r.area() > 0.0 {
+                    let scale = if sec { draw.secondary_drag.unwrap_or(draw.primary_drag) } else { draw.primary_drag };
+                    let drag = (!bk.percent()).then(|| scale.drag(raw_value, end)).flatten();
+                    let hits = draw.axis_break.map_or([r, Rect::ZERO], |axis| axis.visible_rects(plot, r, horiz));
+                    for hit in hits.into_iter().filter(|hit| hit.area() > 0.0) {
+                        edit.rect(element, hit, drag);
+                    }
+                }
                 fill_with(ctx, &paint, r.abs(), m);
                 if !waterfall && let Some((oc, ow)) = bar_outline(rctx, s).filter(|o| o.1 > 0.0) {
                     ctx.set_transform(m);
@@ -1122,11 +1560,12 @@ fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>) -> Vec<(f64, f6
                     ctx.set_stroke(kurbo::Stroke::new(ow));
                     ctx.stroke_path(&r.abs().to_path(0.1));
                 }
-                if waterfall && i + 1 < ncat && !horiz {
+                if waterfall && i + 1 < waterfall_bars.len() && !horiz {
                     let y = to_v(b);
+                    let (edge, distance) = if c.cat_reversed { (r.x0, bar - band) } else { (r.x1, band - bar) };
                     let mut j = BezPath::new();
-                    j.move_to((r.x1, y));
-                    j.line_to((r.x1 + (band - bar), y));
+                    j.move_to((edge, y));
+                    j.line_to((edge + distance, y));
                     ctx.set_paint(color(Rgba::rgb(0xA6, 0xA6, 0xA6), 1.0));
                     ctx.set_stroke(kurbo::Stroke::new(0.75));
                     ctx.stroke_path(&j);
@@ -1138,16 +1577,20 @@ fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>) -> Vec<(f64, f6
                         err_marks.push((mid, p0, p1, bar.min(base * 0.8) * 0.5, e.end_cap));
                     }
                 }
-                if let Some(t) = bar_data_label(c, s, i) {
+                if (draw.visible_value)(end)
+                    && let Some(t) = bar_data_label(c, s, i)
+                {
                     let lr = if horiz {
                         Rect::new(r.x1 + 2.0, r.y0, r.x1 + 40.0, r.y1)
                     } else {
                         Rect::new(r.x0 - 10.0, r.y0 - base * 1.4, r.x1 + 10.0, r.y0)
                     };
-                    label(
+                    let labels_edit = if draw.synthetic { Edit { capture: None, ..edit } } else { edit };
+                    labels_edit.label(
                         ctx,
                         rctx,
                         m,
+                        ChartElement::DataLabel { series: *si, point: i },
                         &t,
                         lr,
                         LabelStyle {
@@ -1190,7 +1633,7 @@ mod bar_label_tests {
     }
 }
 
-fn draw_pie(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64, text_col: Rgba) {
+fn draw_pie(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64, text_col: Rgba, edit: Edit<'_>) {
     let Some(s) = c.series.first() else { return };
     let vals: Vec<f64> = s.values.iter().map(|v| v.unwrap_or(0.0).max(0.0)).collect();
     let total: f64 = vals.iter().sum();
@@ -1215,13 +1658,31 @@ fn draw_pie(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rec
         ctx.set_paint(color(Rgba::WHITE, 1.0));
         ctx.set_stroke(kurbo::Stroke::new(1.0));
         ctx.stroke_path(&p);
+        if sweep > 0.0 && edit.capture.is_some() {
+            let element = ChartElement::Point { series: 0, point: i };
+            if c.kind == ChartType::Doughnut {
+                let inner = r * c.hole_size.clamp(0.1, 0.9);
+                let ring = kurbo::Arc::new(cen, (inner, inner), a0 + sweep, -sweep, 0.0);
+                let mut wedge = BezPath::new();
+                wedge.move_to(Point::new(cen.x + r * a0.cos(), cen.y + r * a0.sin()));
+                wedge.extend(arc.append_iter(0.1));
+                let a1 = a0 + sweep;
+                wedge.line_to(Point::new(cen.x + inner * a1.cos(), cen.y + inner * a1.sin()));
+                wedge.extend(ring.append_iter(0.1));
+                wedge.close_path();
+                edit.fill(element, &wedge, None);
+            } else {
+                edit.fill(element, &p, None);
+            }
+        }
         if c.series_data_labels(s) {
             let mid = a0 + sweep / 2.0;
             let lp = Point::new(cen.x + r * 0.65 * mid.cos(), cen.y + r * 0.65 * mid.sin());
-            label(
+            edit.label(
                 ctx,
                 rctx,
                 m,
+                ChartElement::DataLabel { series: 0, point: i },
                 &c.data_label(s, *v),
                 Rect::new(lp.x - 30.0, lp.y - 10.0, lp.x + 30.0, lp.y + 10.0),
                 LabelStyle {

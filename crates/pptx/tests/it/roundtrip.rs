@@ -5,7 +5,7 @@ use std::sync::Arc;
 use deckcraft_color::{ColorTransform, Rgba, SchemeSlot};
 use deckcraft_geom::Xfrm;
 use deckcraft_model::anim::{AnimClass, AnimStart, Animation, TextBuild, Transition};
-use deckcraft_model::chart::{Chart, ChartType};
+use deckcraft_model::chart::{AnnotationPoint, AxisBreak, Chart, ChartAnnotation, ChartType};
 use deckcraft_model::style::{
     ColorRef, Dash, Effects, Fill, Glow, Gradient, GradientFlip, GradientShape, GradientStop, Line, LineEnd, PatternFill, PictureAdjust, PictureFill,
     PictureMode, Shadow,
@@ -24,6 +24,221 @@ fn png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
     let mut out = std::io::Cursor::new(vec![]);
     image::DynamicImage::ImageRgb8(img).write_to(&mut out, image::ImageFormat::Png).expect("png");
     out.into_inner()
+}
+
+/// ThinkCraft inline workbook bindings use native editable DrawingML field runs and shape tags.
+/// Both must survive a save/reopen cycle so a refresh can reconnect to the source file.
+#[test]
+fn thinkcraft_inline_workbook_field_and_binding_metadata_survive_round_trip() {
+    let mut p = defaults::new_presentation(None);
+    let mut text_shape = shape(&mut p, "Linked text", 100.0, 120.0, 320.0, 40.0);
+    text_shape.text_box = true;
+    text_shape.text = Some(TextBody {
+        paragraphs: vec![Paragraph {
+            runs: vec![
+                Run::new("Revenue: "),
+                Run { text: "12.5".into(), props: RunProps::default(), kind: RunKind::Field { field: "tc-7-1".into() } },
+                Run::new(" million"),
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    text_shape.tags = vec![(
+        "thinkcraft.textLink.v1".into(),
+        serde_json::json!({
+            "schemaVersion":1,
+            "bindings":[{
+                "fieldId":"tc-7-1","lastValue":"12.5","literalOverride":false,
+                "binding":{"canonicalPath":"C:\\Data\\finance.xlsx","sheet":"Summary","range":"B4",
+                    "workbookIdentity":"local-file-id","revision":"sha256:abc"}
+            }]
+        })
+        .to_string(),
+    )];
+    Arc::make_mut(&mut p.slides[0]).shapes.push(text_shape);
+
+    let bytes = deckcraft_pptx::export(&p).expect("export");
+    let back = deckcraft_pptx::import(&bytes).expect("import");
+    let loaded_slide = back.slides.first().expect("slide");
+    let loaded = loaded_slide.shapes.iter().find(|shape| shape.name == "Linked text").expect("linked text");
+    let text = loaded.text.as_ref().expect("text body");
+    let runs = &text.paragraphs[0].runs;
+    assert_eq!(runs.iter().map(|run| run.text.as_str()).collect::<String>(), "Revenue: 12.5 million");
+    assert!(runs.iter().any(|run| matches!(&run.kind, RunKind::Field { field } if field == "tc-7-1")));
+    let metadata = loaded.tags.iter().find(|(name, _)| name == "thinkcraft.textLink.v1").expect("binding metadata");
+    let metadata: serde_json::Value = serde_json::from_str(&metadata.1).expect("binding JSON");
+    assert_eq!(metadata["bindings"][0]["binding"]["canonicalPath"], "C:\\Data\\finance.xlsx");
+    assert_eq!(metadata["bindings"][0]["lastValue"], "12.5");
+}
+
+#[test]
+fn thinkcraft_chart_annotations_survive_native_and_chartex_export() {
+    let mut p = defaults::new_presentation(None);
+    let mut expected = Vec::new();
+    for kind in [ChartType::Column, ChartType::Waterfall] {
+        let mut chart = Chart::sample(kind);
+        // Retain a dormant break so it works again if a workbook refresh restores the range.
+        chart.annotations.axis_break = Some(AxisBreak::Trim { minimum: 10_000.0 });
+        chart.annotations.marks.push(ChartAnnotation::ValueLine { value: 10.5, label: "Goal & margin".into(), anchor: None });
+        let mut item = shape(&mut p, kind.label(), 20.0, 10.0, 400.0, 225.0);
+        expected.push((kind, chart.annotations.clone()));
+        item.kind = ShapeKind::Chart(Box::new(chart));
+        Arc::make_mut(&mut p.slides[0]).shapes.push(item);
+    }
+
+    let preview = png(8, 4, [20, 80, 140]);
+    let bytes =
+        deckcraft_pptx::export_as_with_chart_previews(&p, "pptx", &|_, _, item| (item.name == ChartType::Waterfall.label()).then(|| preview.clone()))
+            .expect("export ChartEx with preview");
+    for reopened in [round(&p), deckcraft_pptx::import(&bytes).expect("import ChartEx with preview")] {
+        for (kind, annotations) in &expected {
+            let item = by_name(&reopened.slides[0], kind.label());
+            let ShapeKind::Chart(chart) = &item.kind else { panic!("expected chart") };
+            assert_eq!(chart.kind, *kind);
+            assert_eq!(&chart.annotations, annotations);
+            assert!(item.tags.is_empty());
+        }
+    }
+}
+
+#[test]
+fn thinkcraft_chart_preview_restores_the_grouped_editable_chart_and_links() {
+    let mut p = defaults::new_presentation(None);
+    let mut editable = shape(&mut p, "Linked revenue", 10.0, 20.0, 400.0, 225.0);
+    let chart_id = editable.id;
+    let xf = editable.xfrm.as_mut().unwrap();
+    xf.rot = 30.0;
+    xf.flip_h = true;
+    let mut chart = Chart::sample(ChartType::Column);
+    let from = AnnotationPoint { series: chart.series[0].name.clone(), category: chart.categories[0].clone() };
+    let to = AnnotationPoint { series: chart.series[0].name.clone(), category: chart.categories[1].clone() };
+    chart.annotations.axis_break = Some(AxisBreak::Skip { from: 5.5, to: 10.5 });
+    chart.annotations.marks = vec![
+        ChartAnnotation::ValueLine { value: 20.5, label: "Target".into(), anchor: None },
+        ChartAnnotation::Difference { from: from.clone(), to: to.clone() },
+        ChartAnnotation::Cagr { from, to, years: 3.0 },
+    ];
+    let annotations = chart.annotations.clone();
+    let data = chart.series[0].values.clone();
+    editable.kind = ShapeKind::Chart(Box::new(chart));
+    editable.tags.push(("thinkcraft.workbookLink.v1".into(), "workbook binding".into()));
+    editable.click = Some(Hyperlink {
+        action: Action::Url { url: "https://example.org/data".into() },
+        tooltip: "Source".into(),
+        highlight_click: false,
+        stop_sound: false,
+        sound: None,
+        zoom_return: None,
+    });
+    let mut group = shape(&mut p, "Charts", 0.0, 0.0, 850.0, 300.0);
+    let mut plain = shape(&mut p, "Unannotated", 420.0, 20.0, 400.0, 225.0);
+    plain.kind = ShapeKind::Chart(Box::new(Chart::sample(ChartType::Line)));
+    let expected_link = editable.click.clone();
+    let expected_transform = editable.xfrm;
+    group.kind = ShapeKind::Group { children: vec![editable, plain], child: Xfrm::new(0.0, 0.0, 850.0, 300.0) };
+    let slide = Arc::make_mut(&mut p.slides[0]);
+    slide.shapes.push(group);
+    slide.animations.push(Animation { shape: chart_id, class: AnimClass::Entrance, effect: "appear".into(), ..Default::default() });
+
+    let image = png(8, 4, [80, 130, 200]);
+    for extension in ["pptx", "potx", "ppsx"] {
+        let bytes = deckcraft_pptx::export_as_with_chart_previews(&p, extension, &|doc, slide, item| {
+            assert_eq!(doc.slides[0].id, slide.id);
+            assert_eq!(item.id, chart_id);
+            Some(image.clone())
+        })
+        .expect("export with preview");
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("PPTX package");
+        let preview_name = zip.file_names().find(|name| name.starts_with("ppt/media/") && name.ends_with(".png")).unwrap().to_owned();
+        let mut preview_bytes = Vec::new();
+        std::io::Read::read_to_end(&mut zip.by_name(&preview_name).unwrap(), &mut preview_bytes).unwrap();
+        assert_eq!(preview_bytes, image);
+        let xml = std::io::read_to_string(zip.by_name("ppt/slides/slide1.xml").unwrap()).unwrap();
+        assert!(xml.contains("<p:pic>") && xml.contains(r#"hidden="1""#), "{xml}");
+        assert_eq!(xml.matches("<p:graphicFrame>").count(), 2);
+
+        let reopened = deckcraft_pptx::import(&bytes).expect("reopen");
+        let slide = &reopened.slides[0];
+        let group = by_name(slide, "Charts");
+        assert_eq!(group.children().len(), 2);
+        let restored = &group.children()[0];
+        assert_eq!(restored.id, chart_id);
+        assert_eq!(restored.name, "Linked revenue");
+        assert_eq!(restored.xfrm, expected_transform);
+        assert_eq!(restored.click, expected_link);
+        assert_eq!(restored.tags, [("thinkcraft.workbookLink.v1".into(), "workbook binding".into())]);
+        assert_eq!(slide.animations[0].shape, restored.id);
+        let ShapeKind::Chart(chart) = &restored.kind else { panic!("expected chart") };
+        assert_eq!(chart.annotations, annotations);
+        assert_eq!(chart.series[0].values, data);
+        assert!(matches!(&group.children()[1].kind, ShapeKind::Chart(chart) if chart.kind == ChartType::Line && chart.annotations.is_empty()));
+    }
+}
+
+/// Mekko is represented as an editable stacked-column fallback plus a ThinkCraft extension in
+/// PPTX. The extension must retain the variable-width semantics when DeckCraft reopens the file.
+#[test]
+fn thinkcraft_mekko_kind_and_widths_survive_pptx_round_trip() {
+    let mut presentation = defaults::new_presentation(None);
+    let blank = defaults::layout_of_kind(&presentation, deckcraft_model::LayoutType::Blank).unwrap_or_default();
+    let mut slide = defaults::new_slide(&mut presentation, blank).expect("blank slide");
+    for kind in [ChartType::PercentMekko, ChartType::BarMekko] {
+        let mut chart = Chart::sample(kind);
+        chart.category_widths = vec![2.5, 7.25, 4.0, 1.5];
+        let mut chart_shape = shape(&mut presentation, kind.label(), 100.0, 100.0, 400.0, 260.0);
+        chart_shape.kind = ShapeKind::Chart(Box::new(chart));
+        slide.shapes.push(chart_shape);
+    }
+    presentation.slides.push(Arc::new(slide));
+
+    let reopened = deckcraft_pptx::import(&deckcraft_pptx::export(&presentation).expect("export")).expect("import");
+    let charts: Vec<_> = reopened
+        .slides
+        .iter()
+        .flat_map(|slide| slide.shapes.iter())
+        .filter_map(|shape| match &shape.kind {
+            ShapeKind::Chart(chart) => Some(chart),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(charts.len(), 2);
+    for (chart, kind) in charts.iter().zip([ChartType::PercentMekko, ChartType::BarMekko]) {
+        assert_eq!(chart.kind, kind);
+        assert_eq!(chart.category_widths, [2.5, 7.25, 4.0, 1.5]);
+    }
+}
+
+#[test]
+fn thinkcraft_percent_area_writes_percent_stacked_grouping_and_keeps_raw_values() {
+    use std::io::Read;
+
+    let mut presentation = defaults::new_presentation(None);
+    let mut chart_shape = shape(&mut presentation, "Percent area", 100.0, 100.0, 400.0, 260.0);
+    let chart = Chart::sample(ChartType::PercentArea);
+    let expected: Vec<_> = chart.series.iter().map(|series| series.values.clone()).collect();
+    chart_shape.kind = ShapeKind::Chart(Box::new(chart));
+    Arc::make_mut(&mut presentation.slides[0]).shapes.push(chart_shape);
+
+    let bytes = deckcraft_pptx::export(&presentation).expect("export");
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("PPTX archive");
+    let part = archive.file_names().find(|name| name.starts_with("ppt/charts/") && name.ends_with(".xml")).expect("chart part").to_owned();
+    let mut xml = String::new();
+    archive.by_name(&part).expect("chart XML part").read_to_string(&mut xml).expect("chart XML");
+    assert!(xml.contains(r#"<c:grouping val="percentStacked""#));
+    assert!(xml.contains(r#"<c:numFmt formatCode="0%" sourceLinked="1""#));
+
+    let reopened = deckcraft_pptx::import(&bytes).expect("import");
+    let chart = reopened.slides[0]
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.kind {
+            ShapeKind::Chart(chart) => Some(chart),
+            _ => None,
+        })
+        .expect("reopened chart");
+    assert_eq!(chart.kind, ChartType::PercentArea);
+    assert_eq!(chart.series.iter().map(|series| &series.values).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
 }
 
 fn shape(p: &mut Presentation, name: &str, x: f64, y: f64, w: f64, h: f64) -> Shape {
@@ -830,7 +1045,26 @@ fn tables_round_trip() {
 
 #[test]
 fn charts_round_trip() {
-    let p = rich_deck();
+    let mut p = rich_deck();
+    for shape in &mut std::sync::Arc::make_mut(&mut p.slides[4]).shapes {
+        if let ShapeKind::Chart(chart) = &mut shape.kind {
+            match chart.kind {
+                ChartType::Scatter => {
+                    chart.series[0].x_values = vec![Some(1.5), Some(2.5), Some(3.5), Some(4.5)];
+                }
+                ChartType::Bubble => {
+                    for series in &mut chart.series {
+                        series.x_values = vec![Some(1.5), Some(2.5), Some(3.5), Some(4.5)];
+                        series.sizes = vec![Some(4.0), Some(9.0), Some(16.0), Some(25.0)];
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let bubble = by_name(&p.slides[4], "Chart 10");
+    let ShapeKind::Chart(bubble) = &bubble.kind else { panic!("sample Bubble chart") };
+    assert_eq!(bubble.series[0].x_values, [Some(1.5), Some(2.5), Some(3.5), Some(4.5)], "fixture sets bubble X data");
     let q = round(&p);
     for (sa, sb) in p.slides[4].shapes.iter().zip(q.slides[4].shapes.iter()) {
         let (ShapeKind::Chart(a), ShapeKind::Chart(b)) = (&sa.kind, &sb.kind) else { continue };
@@ -840,6 +1074,12 @@ fn charts_round_trip() {
         for (x, y) in a.series.iter().zip(b.series.iter()) {
             assert_eq!(x.name, y.name);
             assert_eq!(x.values, y.values, "{}", sa.name);
+            if a.kind == ChartType::Scatter || a.kind == ChartType::Bubble {
+                assert_eq!(x.x_values, y.x_values, "{} X values", sa.name);
+            }
+            if a.kind == ChartType::Bubble {
+                assert_eq!(x.sizes, y.sizes, "{} bubble sizes", sa.name);
+            }
         }
         if !matches!(a.kind, ChartType::Scatter | ChartType::Bubble) {
             assert_eq!(a.categories, b.categories);

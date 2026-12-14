@@ -16,6 +16,42 @@ fn deck_with(shapes: Vec<Shape>) -> Presentation {
 }
 
 #[test]
+fn chart_value_line_tracks_its_plotted_stack_anchor() {
+    use deckcraft_model::chart::{AnnotationPoint, ChartAnnotation, ChartElement, Series};
+
+    let layout = |upper: f64, removed: bool| {
+        let mut chart = Chart::sample(ChartType::StackedColumn);
+        chart.categories = vec!["Q1".into(), "Q2".into()];
+        chart.series = vec![
+            Series { name: "Base".into(), values: vec![Some(8.0), Some(10.0)], ..Default::default() },
+            Series { name: "Increment".into(), values: vec![Some(12.0), (!removed).then_some(upper)], ..Default::default() },
+        ];
+        chart.y_max = Some(50.0);
+        chart.annotations.marks.push(ChartAnnotation::ValueLine {
+            value: 1.0,
+            label: "Target".into(),
+            anchor: Some(AnnotationPoint { series: "Increment".into(), category: "Q2".into() }),
+        });
+        let shape = Shape {
+            id: ShapeId(506),
+            xfrm: Some(Xfrm::new(20.0, 20.0, 420.0, 320.0)),
+            kind: ShapeKind::Chart(Box::new(chart)),
+            ..Default::default()
+        };
+        let deck = deck_with(vec![shape]);
+        super::chart_edit_layout(&deck, &deck.slides[0], &deck.slides[0].shapes[0]).unwrap()
+    };
+    let position = |layout: &super::ChartEditLayout| {
+        let line = layout.elements.iter().find(|region| region.element == ChartElement::Annotation { index: 0 }).unwrap();
+        let point = layout.data_anchors.iter().find(|p| p.series == 1 && p.category == 1).unwrap();
+        assert!((line.bounds.center().y - point.position.y).abs() < 0.01);
+        point.position.y
+    };
+    assert!(position(&layout(30.0, false)) < position(&layout(15.0, false)));
+    assert!(!layout(30.0, true).annotations.contains_key(&0));
+}
+
+#[test]
 fn blank_slide_renders_white_background() {
     let p = Presentation::default();
     let img = render_slide(&p, 0, &RenderOpts { scale: 0.25, ..Default::default() });
@@ -369,6 +405,43 @@ fn chart_axis_titles_are_drawn() {
     let bottom = (380, 490, 580, 520);
     assert!(ink(&titled, left) > ink(&bare, left) + 30, "value axis title");
     assert!(ink(&titled, bottom) > ink(&bare, bottom) + 30, "category axis title");
+}
+
+#[test]
+fn percentage_mekko_renders_variable_category_band_widths() {
+    use deckcraft_model::style::Fill;
+    let draw = |widths: Vec<f64>| {
+        let mut chart = Chart::default();
+        chart.kind = ChartType::PercentMekko;
+        chart.title = None;
+        chart.legend = None;
+        chart.gridlines = false;
+        chart.categories = vec!["A".into(), "B".into()];
+        chart.category_widths = widths;
+        chart.series = vec![deckcraft_model::chart::Series {
+            name: "Amount".into(),
+            values: vec![Some(1.0), Some(1.0)],
+            point_fills: vec![(0, Fill::solid(ColorRef::rgb(Rgba::rgb(220, 40, 40)))), (1, Fill::solid(ColorRef::rgb(Rgba::rgb(40, 40, 220))))],
+            ..Default::default()
+        }];
+        let shape =
+            Shape { id: ShapeId(902), xfrm: Some(Xfrm::new(0.0, 0.0, 480.0, 360.0)), kind: ShapeKind::Chart(Box::new(chart)), ..Default::default() };
+        render_slide(&deck_with(vec![shape]), 0, &RenderOpts { scale: 1.0, ..Default::default() })
+    };
+    let narrow_first = draw(vec![1.0, 3.0]);
+    let wide_first = draw(vec![3.0, 1.0]);
+    let red_ink_in_first_category = |image: &Image| {
+        (0..image.width)
+            .flat_map(|x| (0..image.height).map(move |y| (x, y)))
+            .filter(|(x, y)| {
+                let pixel = image.pixel(*x, *y);
+                pixel[0] > 160 && pixel[1] < 100 && pixel[2] < 100
+            })
+            .count()
+    };
+    let narrow_count = red_ink_in_first_category(&narrow_first);
+    let wide_count = red_ink_in_first_category(&wide_first);
+    assert!(wide_count > narrow_count * 2, "wide band red ink {wide_count} should exceed narrow band {narrow_count}");
 }
 
 #[test]
@@ -3043,6 +3116,7 @@ fn charts_in_degenerate_frames_draw_without_panicking() {
         ChartType::StackedLine,
         ChartType::Area,
         ChartType::StackedArea,
+        ChartType::PercentArea,
         ChartType::Pie,
         ChartType::Doughnut,
         ChartType::Scatter,

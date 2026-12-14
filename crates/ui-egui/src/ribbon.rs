@@ -28,6 +28,7 @@ mod shape_format;
 mod slide_show;
 mod smartart;
 mod table;
+mod thinkcraft;
 mod title_bar;
 mod transitions;
 mod view;
@@ -55,6 +56,7 @@ use slide_show::{record, slide_show};
 use smartart::smartart_design;
 pub use table::paint_table_style;
 use table::{table_design, table_layout};
+use thinkcraft::thinkcraft;
 pub use title_bar::{MAC_CONTENT_LEFT, MAC_TITLE_BAR, TITLE_H, title_bar};
 #[cfg(test)]
 use title_bar::{MAC_LIGHT, MAC_LIGHT_PITCH, MAC_LIGHTS_LEFT, title_geometry};
@@ -124,7 +126,7 @@ fn tab_label(id: &str) -> &str {
     if id == DIAGRAM_TAB_ID { "Diagram Design" } else { id }
 }
 
-const TABS: [&str; 10] = ["Home", "Insert", "Draw", "Design", "Transitions", "Animations", "Slide Show", "Record", "Review", "View"];
+const TABS: [&str; 11] = ["Home", "Insert", "Draw", "Design", "Transitions", "Animations", "Slide Show", "Record", "Review", "View", "ThinkCraft"];
 
 /// Tab row and the ribbon card.
 pub fn show(app: &mut SlideApp, ui: &mut Ui) {
@@ -230,6 +232,7 @@ pub fn show(app: &mut SlideApp, ui: &mut Ui) {
                         "Record" => record(app, ui),
                         "Review" => review(app, ui),
                         "View" => view(app, ui),
+                        "ThinkCraft" => thinkcraft(app, ui),
                         "Shape Format" => shape_format(app, ui),
                         "Picture Format" => picture_format(app, ui),
                         "Table Design" => table_design(app, ui),
@@ -376,6 +379,11 @@ pub fn menu_item(app: &mut SlideApp, ui: &mut Ui, icon: Icon, label: &str, id: &
 mod tests {
     use super::*;
     use deckcraft_model::anim::TextBuild;
+
+    #[test]
+    fn thinkcraft_is_added_after_all_existing_primary_tabs() {
+        assert_eq!(TABS, ["Home", "Insert", "Draw", "Design", "Transitions", "Animations", "Slide Show", "Record", "Review", "View", "ThinkCraft"]);
+    }
 
     /// Paints one transition tile and one animation tile and returns the colour of every label.
     fn tile_label_colours(dark: bool) -> Vec<Color32> {

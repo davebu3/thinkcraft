@@ -119,6 +119,7 @@ fn services(native_wayland: bool) -> Services {
         pick_open: Some(Box::new(|purpose: &str| {
             let d = rfd::FileDialog::new();
             let d = match purpose {
+                "workbook" => d.set_title("Choose a workbook").add_filter("Excel workbooks", &["xlsx", "xlsm"]),
                 "picture" => d.add_filter("Pictures", &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"]),
                 "audio" => d.add_filter(
                     "Audio",
@@ -239,9 +240,17 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         });
     let identity = if early.profile.is_nightly() {
         deckcraft_ui_egui::os_window::LaunchIdentity::NightlyV1
+    } else if cfg!(all(windows, feature = "thinkcraft-local")) {
+        deckcraft_ui_egui::os_window::LaunchIdentity::ThinkCraft
     } else {
         deckcraft_ui_egui::os_window::LaunchIdentity::Stable
     };
+    if identity == deckcraft_ui_egui::os_window::LaunchIdentity::ThinkCraft
+        && let Err(error) = process_identity::initialize(true, deckcraft_ui_egui::os_window::id_for(identity))
+    {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2);
+    }
     if let Err(error) = launch_profile::install(early.profile).and_then(|()| deckcraft_ui_egui::os_window::select_identity(identity)) {
         report_launch_profile_error(&error);
         std::process::exit(2);
@@ -309,7 +318,7 @@ fn main() -> eframe::Result {
     // Session) is captured; see `logging`.
     let logger = logging::install();
     // Nightly is managed by ArtCraft Launcher: no stable self-update helper runs in it.
-    if !nightly
+    if deckcraft_ui_egui::os_window::stable_services_allowed()
         && let Some(done) = craft_update::self_update::finish(&deckcraft_ui_egui::UPDATE_APP, &std::env::args_os().skip(1).collect::<Vec<_>>())
     {
         if let Err(e) = done {
@@ -414,8 +423,7 @@ fn main() -> eframe::Result {
                 app.services.displays = Some(Box::new(move || display_count(&window)));
             }
             load_prefs(&mut app);
-            if !nightly {
-                // Nightly is managed by ArtCraft Launcher: no self-update prompt or stable feed.
+            if deckcraft_ui_egui::os_window::stable_services_allowed() {
                 app.enable_update_checks();
             }
             // AutoRecover: reopen what a previous run left unsaved, then keep it current.
