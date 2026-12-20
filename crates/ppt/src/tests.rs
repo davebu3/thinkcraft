@@ -379,31 +379,42 @@ Then wave"
 /// Text with very many formatting runs is laid into runs in about linear time. Each lookup used to
 /// scan the run starts from the beginning, so the cost grew with runs²: in a debug build these 640k
 /// one-character runs (about 6 MB of file) took 75 s that way, and take about 2 s with binary search.
+///
+/// The check compares the file with a quarter of its runs instead of a fixed time, so a slow machine
+/// doesn't fail it: four times the runs costs about four times as long in linear time and about
+/// sixteen times as long in quadratic time. The FreeBSD CI guest, whose memory the host swaps, took
+/// 50-72 s for the full file, past the 20 s limit this test used to have.
 #[test]
 fn many_character_runs_are_not_quadratic() {
     const N: usize = 640_000;
-    let text: String = (0..N).map(|i| if i % 2 == 0 { 'a' } else { '\u{0B}' }).collect();
-    let mut style = vec![];
-    style.extend_from_slice(&(N as u32 + 1).to_le_bytes());
-    style.extend_from_slice(&0u16.to_le_bytes());
-    style.extend_from_slice(&0u32.to_le_bytes()); // a paragraph exception with no fields
-    for _ in 0..=N {
-        style.extend_from_slice(&1u32.to_le_bytes());
-        style.extend_from_slice(&0u32.to_le_bytes()); // a character exception with no fields
+    fn import_runs(n: usize) -> std::time::Duration {
+        let text: String = (0..n).map(|i| if i % 2 == 0 { 'a' } else { '\u{0B}' }).collect();
+        let mut style = vec![];
+        style.extend_from_slice(&(n as u32 + 1).to_le_bytes());
+        style.extend_from_slice(&0u16.to_le_bytes());
+        style.extend_from_slice(&0u32.to_le_bytes()); // a paragraph exception with no fields
+        for _ in 0..=n {
+            style.extend_from_slice(&1u32.to_le_bytes());
+            style.extend_from_slice(&0u32.to_le_bytes()); // a character exception with no fields
+        }
+        let shape = container(
+            rt::SP_CONTAINER,
+            0,
+            &[fsp(202, 2060, 0xA00), anchor(0, 0, 1000, 1000), text_box(1, &text, &[atom(rt::STYLE_TEXT_PROP, 0, &style)])],
+        );
+        let slide = container(rt::SLIDE, 0, &[slide_atom(1, MASTER_ID, 0x7), drawing(None, &[shape])]);
+        let (cu, doc, pics) = streams_of(0xE391_C05F, 1, slide, None);
+        let bytes = crate::cfb::build(&[("Current User", &cu), ("PowerPoint Document", &doc), ("Pictures", &pics)]);
+        let t = std::time::Instant::now();
+        let p = crate::import(&bytes).unwrap();
+        let elapsed = t.elapsed();
+        let runs = &p.slides[0].shapes[0].text.as_ref().unwrap().paragraphs[0].runs;
+        assert_eq!(runs.iter().filter(|r| r.kind == RunKind::Break).count(), n / 2);
+        elapsed
     }
-    let shape = container(
-        rt::SP_CONTAINER,
-        0,
-        &[fsp(202, 2060, 0xA00), anchor(0, 0, 1000, 1000), text_box(1, &text, &[atom(rt::STYLE_TEXT_PROP, 0, &style)])],
-    );
-    let slide = container(rt::SLIDE, 0, &[slide_atom(1, MASTER_ID, 0x7), drawing(None, &[shape])]);
-    let (cu, doc, pics) = streams_of(0xE391_C05F, 1, slide, None);
-    let bytes = crate::cfb::build(&[("Current User", &cu), ("PowerPoint Document", &doc), ("Pictures", &pics)]);
-    let t = std::time::Instant::now();
-    let p = crate::import(&bytes).unwrap();
-    assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?}", t.elapsed());
-    let runs = &p.slides[0].shapes[0].text.as_ref().unwrap().paragraphs[0].runs;
-    assert_eq!(runs.iter().filter(|r| r.kind == RunKind::Break).count(), N / 2);
+    let quarter = import_runs(N / 4);
+    let full = import_runs(N);
+    assert!(full < quarter * 8, "{N} runs took {full:?}, {} runs took {quarter:?}", N / 4);
 }
 
 /// A slide naming a master that doesn't exist falls back to the first main master, every time. The
