@@ -377,16 +377,18 @@ Then wave"
 }
 
 /// Text with very many formatting runs is laid into runs in about linear time. Each lookup used to
-/// scan the run starts from the beginning, so the cost grew with runs²: in a debug build these 640k
-/// one-character runs (about 6 MB of file) took 75 s that way, and take about 2 s with binary search.
+/// scan the run starts from the beginning, so the cost grew with runs²: in a dev build these 160k
+/// one-character runs (about 1.5 MB of file) took about 28 s that way, and well under a second with
+/// binary search.
 ///
 /// The check compares the file with a quarter of its runs instead of a fixed time, so a slow machine
 /// doesn't fail it: four times the runs costs about four times as long in linear time and about
-/// sixteen times as long in quadratic time. The FreeBSD CI guest, whose memory the host swaps, took
-/// 50-72 s for the full file, past the 20 s limit this test used to have.
+/// sixteen times as long in quadratic time. The file stays small because every run is a full `Run`:
+/// 640k runs took 2.5 GB, and on the FreeBSD CI guest, whose memory the host swaps, that import
+/// took 30 times as long as a quarter of it.
 #[test]
 fn many_character_runs_are_not_quadratic() {
-    const N: usize = 640_000;
+    const N: usize = 160_000;
     fn import_runs(n: usize) -> std::time::Duration {
         let text: String = (0..n).map(|i| if i % 2 == 0 { 'a' } else { '\u{0B}' }).collect();
         let mut style = vec![];
