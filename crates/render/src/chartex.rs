@@ -10,11 +10,12 @@ use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
 use vello_cpu::RenderContext;
 
 use crate::chart::edit::Edit;
-use crate::chart::{label, series_color};
+use crate::chart::{Label, Plot, label, series_color};
 use crate::color;
 
 /// Draw `c` inside `area` (the space left by the title and legend).
-pub fn draw(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64, text_col: Rgba, edit: Edit<'_>) {
+pub(crate) fn draw(ctx: &mut RenderContext, rctx: &Ctx, plot: Plot<'_>) {
+    let Plot { chart: c, transform: m, area, base, text_col, edit } = plot;
     let Some(s) = c.series.first() else { return };
     if c.kind == ChartType::RegionMap {
         region_tiles(ctx, rctx, c, m, area, base, text_col);
@@ -37,7 +38,7 @@ pub fn draw(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rec
         ChartType::Treemap if !c.category_levels.is_empty() => tree_treemap(ctx, rctx, c, m, area, base, labels.then_some(&value_label), edit),
         ChartType::Treemap => treemap(ctx, rctx, c, m, area, base, &vals, labels.then_some(&value_label), edit),
         _ if !c.category_levels.is_empty() => tree_sunburst(ctx, rctx, c, m, area, base, edit),
-        _ => sunburst(ctx, rctx, c, m, area, base, &vals, edit),
+        _ => sunburst(ctx, rctx, plot, &vals),
     }
 }
 
@@ -80,9 +81,11 @@ fn funnel(
                 rctx,
                 m,
                 ChartElement::CategoryLabel { index: i },
-                name,
-                Rect::new(area.x0, y, plot.x0 - base * 0.4, y + band),
-                crate::chart::LabelStyle { size: base, align: Align::Right, anchor: Anchor::Middle, col: text_col, bold: false },
+                Label {
+                    text: name,
+                    rect: Rect::new(area.x0, y, plot.x0 - base * 0.4, y + band),
+                    style: crate::chart::LabelStyle { size: base, align: Align::Right, anchor: Anchor::Middle, col: text_col, bold: false },
+                },
             );
         }
         edit.label(
@@ -90,9 +93,11 @@ fn funnel(
             rctx,
             m,
             ChartElement::DataLabel { series: 0, point: i },
-            &value_label(*v),
-            Rect::new(cx - 60.0, y, cx + 60.0, y + band),
-            crate::chart::LabelStyle { size: base, align: Align::Center, anchor: Anchor::Middle, col: Rgba::WHITE, bold: false },
+            Label {
+                text: &value_label(*v),
+                rect: Rect::new(cx - 60.0, y, cx + 60.0, y + band),
+                style: crate::chart::LabelStyle { size: base, align: Align::Center, anchor: Anchor::Middle, col: Rgba::WHITE, bold: false },
+            },
         );
     }
 }
@@ -314,16 +319,19 @@ fn treemap(
                 rctx,
                 m,
                 ChartElement::DataLabel { series: 0, point: i },
-                &text,
-                inner,
-                crate::chart::LabelStyle { size: base, align: Align::Left, anchor: Anchor::Top, col: Rgba::WHITE, bold: false },
+                Label {
+                    text: &text,
+                    rect: inner,
+                    style: crate::chart::LabelStyle { size: base, align: Align::Left, anchor: Anchor::Top, col: Rgba::WHITE, bold: false },
+                },
             );
         }
     }
 }
 
 /// One ring of the innermost level, with the centre left open.
-fn sunburst(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64, vals: &[f64], edit: Edit<'_>) {
+fn sunburst(ctx: &mut RenderContext, rctx: &Ctx, plot: Plot<'_>, vals: &[f64]) {
+    let Plot { chart: c, transform: m, area, base, edit, .. } = plot;
     let total: f64 = vals.iter().sum();
     let r = area.width().min(area.height()) / 2.0 * 0.95;
     let hole = r * 0.35;
@@ -359,9 +367,11 @@ fn sunburst(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rec
                 rctx,
                 m,
                 ChartElement::CategoryLabel { index: i },
-                name,
-                Rect::new(lp.x - 50.0, lp.y - base, lp.x + 50.0, lp.y + base),
-                crate::chart::LabelStyle { size: base, align: Align::Center, anchor: Anchor::Middle, col: Rgba::WHITE, bold: false },
+                Label {
+                    text: name,
+                    rect: Rect::new(lp.x - 50.0, lp.y - base, lp.x + 50.0, lp.y + base),
+                    style: crate::chart::LabelStyle { size: base, align: Align::Center, anchor: Anchor::Middle, col: Rgba::WHITE, bold: false },
+                },
             );
         }
         a0 = a1;
@@ -434,9 +444,17 @@ fn tree_treemap(
                         rctx,
                         m,
                         ChartElement::DataLabel { series: 0, point },
-                        &text,
-                        inner,
-                        crate::chart::LabelStyle { size: base * 0.9, align: Align::Left, anchor: Anchor::Top, col: Rgba::WHITE, bold: false },
+                        Label {
+                            text: &text,
+                            rect: inner,
+                            style: crate::chart::LabelStyle {
+                                size: base * 0.9,
+                                align: Align::Left,
+                                anchor: Anchor::Top,
+                                col: Rgba::WHITE,
+                                bold: false,
+                            },
+                        },
                     );
                 }
                 continue;
@@ -540,7 +558,7 @@ fn tree_sunburst(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area
                 let style =
                     crate::chart::LabelStyle { size: base * 0.9, align: Align::Center, anchor: Anchor::Middle, col: Rgba::WHITE, bold: false };
                 if let Some(index) = n.leaf {
-                    edit.label(ctx, rctx, m, ChartElement::CategoryLabel { index }, &n.name, rect, style);
+                    edit.label(ctx, rctx, m, ChartElement::CategoryLabel { index }, Label { text: &n.name, rect, style });
                 } else {
                     label(ctx, rctx, m, &n.name, rect, style);
                 }

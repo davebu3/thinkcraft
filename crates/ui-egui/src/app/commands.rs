@@ -150,10 +150,10 @@ impl SlideApp {
             }
             "thinkcraft.open" => {
                 self.ui.pane = Some("thinkcraft".into());
-                if let Some(tab) = p.get("tab").and_then(Value::as_str) {
-                    if ["Data", "Chart", "Labels", "Style", "Link", "Annotations"].contains(&tab) {
-                        self.ui.thinkcraft_tab = tab.to_string();
-                    }
+                if let Some(tab) = p.get("tab").and_then(Value::as_str)
+                    && ["Data", "Chart", "Labels", "Style", "Link", "Annotations"].contains(&tab)
+                {
+                    self.ui.thinkcraft_tab = tab.to_string();
                 }
             }
             "view.tab" => {

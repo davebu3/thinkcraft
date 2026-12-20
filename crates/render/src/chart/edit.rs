@@ -7,7 +7,7 @@ use deckcraft_model::chart::{ChartElement, ChartElementStyle};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape as _, Vec2};
 
 use super::annotations::BrokenAxis;
-use super::{Chart, Ctx, LabelStyle, RenderContext, Rgba};
+use super::{Chart, Ctx, Label, LabelStyle, RenderContext, Rgba, Selection};
 
 /// Chart-local geometry, in points. Elements with several pieces can have several regions.
 #[derive(Default)]
@@ -214,8 +214,8 @@ impl Edit<'_> {
         Affine::translate(delta) * transform
     }
 
-    pub fn label(&self, ctx: &mut RenderContext, rctx: &Ctx, transform: Affine, element: ChartElement, text: &str, rect: Rect, style: LabelStyle) {
-        self.label_with_parent(ctx, rctx, transform, element, None, text, rect, style);
+    pub fn label(&self, ctx: &mut RenderContext, rctx: &Ctx, transform: Affine, element: ChartElement, label: Label<'_>) {
+        self.label_with_parent(ctx, rctx, transform, element, None, label);
     }
 
     pub fn label_with_parent(
@@ -225,10 +225,9 @@ impl Edit<'_> {
         transform: Affine,
         element: ChartElement,
         parent: Option<ChartElement>,
-        text: &str,
-        rect: Rect,
-        style: LabelStyle,
+        label: Label<'_>,
     ) {
+        let Label { text, rect, style } = label;
         let inherited = parent.and_then(|parent| self.style(parent));
         let own = self.style(element);
         let style = LabelStyle {
@@ -239,7 +238,8 @@ impl Edit<'_> {
         };
         let font = own.and_then(|style| style.font.as_deref()).or_else(|| inherited.and_then(|style| style.font.as_deref()));
         let text = own.and_then(|style| style.text.as_deref()).unwrap_or(text);
-        super::styled_label(ctx, rctx, self.moved(transform, self.offset(element)), text, rect, style, font, Some((*self, element)));
+        let selection = Selection { edit: *self, element, font };
+        super::styled_label(ctx, rctx, self.moved(transform, self.offset(element)), Label { text, rect, style }, Some(selection));
     }
 
     pub fn rect(&self, element: ChartElement, bounds: Rect, drag: Option<ValueDrag>) {

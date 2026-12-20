@@ -184,8 +184,13 @@ pub(crate) fn restore_editable(shapes: &mut Vec<Shape>) {
 
     let mut items: Vec<Option<Shape>> = std::mem::take(shapes).into_iter().map(Some).collect();
     for (preview, companion) in matched {
-        let mut chart = items[companion].take().expect("unique companion");
-        let picture = items[preview].take().expect("unique preview");
+        // Each index sits in one pair only, so both are still there; if not, leave the shapes as they were.
+        if items[companion].is_none() || items[preview].is_none() {
+            continue;
+        }
+        let (Some(mut chart), Some(picture)) = (items[companion].take(), items[preview].take()) else {
+            continue;
+        };
         chart.id = picture.id;
         chart.name = picture.name;
         // Office graphic frames cannot store chart rotation or flips, but pictures can.

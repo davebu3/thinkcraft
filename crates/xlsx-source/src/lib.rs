@@ -478,11 +478,18 @@ const MAX_TOTAL_CELLS: u64 = 1_000_000;
 const MAX_WORKBOOK_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_XLSX_COL: u64 = 16_384;
 const MAX_XLSX_ROW: u64 = 1_048_576;
+// Windows file attributes and flags for files kept online by a sync client such as a cloud drive.
+// Only Windows reads them; the tests check the attribute test on every platform.
+#[cfg(any(windows, test))]
 const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+#[cfg(any(windows, test))]
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+#[cfg(any(windows, test))]
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+#[cfg(windows)]
 const FILE_FLAG_OPEN_NO_RECALL: u32 = 0x0010_0000;
 
+#[cfg(any(windows, test))]
 fn has_remote_storage_flags(attributes: u32) -> bool {
     attributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
 }

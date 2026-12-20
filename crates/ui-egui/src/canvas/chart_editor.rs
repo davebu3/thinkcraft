@@ -144,6 +144,51 @@ fn corners(bounds: ChartRect, transform: Affine, xf: Xf) -> [Pos2; 4] {
         .map(|p| xf.to_screen(transform * p))
 }
 
+/// A double click on group `id` selects the chart inside it under the pointer, so that chart's
+/// elements can be edited next. Returns whether it did.
+fn select_group_chart(app: &mut SlideApp, response: &egui::Response, xf: Xf, id: ShapeId) -> bool {
+    let Some(st) = app.session.active() else { return false };
+    let Some(shape) = st.shape(id).filter(|shape| matches!(shape.kind, ShapeKind::Group { .. })) else { return false };
+    let child = if response.double_clicked()
+        && let Some(p) = response.interact_pointer_pos().map(|p| xf.to_slide(p))
+        && matches!(app.session.hit_test(p, 4.0 / f64::from(xf.scale)), Some(Hit::Shape { id: hit, .. }) if hit == id)
+    {
+        group_chart_at(st, std::slice::from_ref(shape), p, 0)
+    } else {
+        None
+    };
+    let Some(child) = child else { return false };
+    app.session.set_tool(ToolKind::Select);
+    let _ = app.run("edit.select", json!({"ids": [child.0]}));
+    true
+}
+
+/// Whether chart elements can be edited now: the select tool is on and no painter, modal dialog or
+/// command palette is in the way.
+fn editing_available(app: &SlideApp) -> bool {
+    matches!(app.session.tool.kind, ToolKind::Select)
+        && app.session.painter.is_none()
+        && app.session.anim_painter.is_none()
+        && app.dialog.as_ref().is_none_or(|dialog| !dialog.modal())
+        && app.palette.is_none()
+}
+
+impl Editor {
+    /// The editor state for `chart` at document `revision`: a fresh state for another chart, and
+    /// this one without its layout, hit region, draft and drag once the document has changed.
+    fn for_chart(self, chart: TargetChart, revision: u64) -> Self {
+        let mut state = if self.chart == Some(chart) { self } else { Editor { chart: Some(chart), ..Default::default() } };
+        if state.revision != revision {
+            state.revision = revision;
+            state.layout = None;
+            state.region = None;
+            state.draft = None;
+            state.drag = None;
+        }
+        state
+    }
+}
+
 fn allow_value_edits(shape: &Shape, chart: &Chart) -> bool {
     chart.supports_element_values() && !shape.tags.iter().any(|(tag, _)| tag.eq_ignore_ascii_case(WORKBOOK_LINK))
 }
@@ -152,11 +197,7 @@ fn allow_value_edits(shape: &Shape, chart: &Chart) -> bool {
 /// slide-transform tools cannot move the whole chart in the same gesture.
 pub(super) fn show(app: &mut SlideApp, ui: &mut Ui, response: &egui::Response, painter: &egui::Painter, xf: Xf, tokens: &Tokens) -> bool {
     let state_id = ui.scope_id().with("chart-editor");
-    let enabled = matches!(app.session.tool.kind, ToolKind::Select)
-        && app.session.painter.is_none()
-        && app.session.anim_painter.is_none()
-        && app.dialog.as_ref().is_none_or(|dialog| !dialog.modal())
-        && app.palette.is_none();
+    let enabled = editing_available(app);
     let Some(st) = app.session.active().filter(|st| enabled && st.selection.target == Target::Slides && st.selection.text.is_none()) else {
         ui.data_mut(|data| data.remove::<Editor>(state_id));
         return false;
@@ -171,18 +212,7 @@ pub(super) fn show(app: &mut SlideApp, ui: &mut Ui, response: &egui::Response, p
     let plain = !mods.shift && !mods.alt && !mods.cmd && app.eyedropper.is_none();
     if !matches!(shape.kind, ShapeKind::Chart(_)) {
         ui.data_mut(|data| data.remove::<Editor>(state_id));
-        if plain
-            && matches!(shape.kind, ShapeKind::Group { .. })
-            && response.double_clicked()
-            && let Some(p) = response.interact_pointer_pos().map(|p| xf.to_slide(p))
-            && matches!(app.session.hit_test(p, 4.0 / f64::from(xf.scale)), Some(Hit::Shape { id: hit, .. }) if hit == id)
-            && let Some(child) = group_chart_at(st, std::slice::from_ref(shape), p, 0)
-        {
-            app.session.set_tool(ToolKind::Select);
-            let _ = app.run("edit.select", json!({"ids": [child.0]}));
-            return true;
-        }
-        return false;
+        return plain && select_group_chart(app, response, xf, id);
     }
     let ShapeKind::Chart(chart) = &shape.kind else { return false };
     if chart.verbatim {
@@ -191,17 +221,8 @@ pub(super) fn show(app: &mut SlideApp, ui: &mut Ui, response: &egui::Response, p
     let Some((transform, frame)) = chart_transform(st, st.shapes(), id, Affine::IDENTITY, 0) else { return false };
     let chart_bounds = Rect::from_points(&corners(frame, transform, xf));
     let chart_id = TargetChart { document: st.uid, slide: st.selection.slide, shape: id };
-    let mut state = ui.data(|data| data.get_temp::<Editor>(state_id)).unwrap_or_default();
-    if state.chart != Some(chart_id) {
-        state = Editor { chart: Some(chart_id), ..Default::default() };
-    }
-    if state.revision != st.revision {
-        state.revision = st.revision;
-        state.layout = None;
-        state.region = None;
-        state.draft = None;
-        state.drag = None;
-    }
+    let state = ui.data(|data| data.get_temp::<Editor>(state_id)).unwrap_or_default();
+    let mut state = state.for_chart(chart_id, st.revision);
     let before = state.selected;
     let canvas = response.rect.intersect(ui.clip_rect());
     let office = app.session.tool.dragging();
@@ -244,23 +265,20 @@ pub(super) fn show(app: &mut SlideApp, ui: &mut Ui, response: &egui::Response, p
         if let Some(pos) = input.position.filter(|p| canvas.contains(*p) && p.distance(grab.screen) >= 4.0) {
             let delta = transform.inverse() * xf.to_slide(pos) - grab.start;
             if let Some(mode) = grab.snap {
-                if let Some(target) = mode.drop_at(chart, id, &layout, pos, view) {
-                    if input.down {
-                        snap_preview = Some(target.at);
-                    } else {
-                        edit = target.edit;
-                    }
+                let target = mode.drop_at(chart, id, &layout, pos, view);
+                if input.down {
+                    snap_preview = target.map(|target| target.at);
+                } else {
+                    edit = target.and_then(|target| target.edit);
                 }
             } else if let Some(region) = grab.region.and_then(|index| layout.elements.get(index))
                 && (region.element != ChartElement::AxisBreak || snap::near_value_axis(&layout, pos, view))
             {
-                if input.down {
-                    if drag_available(region, unlinked) {
-                        ghost = Some(delta);
-                        preview_value = region.value_delta(delta.x, delta.y);
-                    }
-                } else {
+                if !input.down {
                     edit = drag_edit(chart, id, region, delta, unlinked);
+                } else if drag_available(region, unlinked) {
+                    ghost = Some(delta);
+                    preview_value = region.value_delta(delta.x, delta.y);
                 }
             }
             if input.down {
