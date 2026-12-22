@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use deckcraft_model::chart::{AnnotationLabelPosition, AnnotationPoint, AxisBreak, ChartAnnotation, ChartElement};
 
 use super::edit::{ChartAnnotationLayout, ChartDataAnchor, Edit, ValueScale};
-use super::{Affine, Align, Anchor, BezPath, Chart, Ctx, LabelStyle, Point, Rect, RenderContext, Rgba, axis_scale, clamp_soft, color};
+use super::{Affine, Align, Anchor, BezPath, Chart, Ctx, Label, LabelStyle, Point, Rect, RenderContext, Rgba, axis_scale, clamp_soft, color};
 use kurbo::Shape as _;
 
 #[derive(Clone, Copy)]
@@ -461,9 +461,7 @@ pub(super) fn draw_labels(ctx: &mut RenderContext, rctx: &Ctx, draw: &MarkDrawin
             rctx,
             draw.transform,
             element,
-            &text,
-            rect,
-            LabelStyle { size, align: Align::Center, anchor: Anchor::Middle, col: ink, bold: true },
+            Label { text: &text, rect, style: LabelStyle { size, align: Align::Center, anchor: Anchor::Middle, col: ink, bold: true } },
         );
     }
 }

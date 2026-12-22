@@ -444,7 +444,18 @@ fn link(app: &mut SlideApp, ui: &mut Ui) {
     if ui.add_enabled(can_preview, egui::Button::new("Preview saved values")).clicked() {
         clear_chart_previews(ui, id);
         let chart_kind = chart_for_id(app, chart_id).map_or(ChartType::Column, |chart| chart.kind);
-        match read_workbook_preview(&path, &sheet, &range, &period_cell, &unit_cell, &category_keys_range, &series_keys_range, chart_kind) {
+        match read_workbook_preview(
+            &path,
+            WorkbookCells {
+                sheet: &sheet,
+                range: &range,
+                period_cell: &period_cell,
+                unit_cell: &unit_cell,
+                category_keys_range: &category_keys_range,
+                series_keys_range: &series_keys_range,
+            },
+            chart_kind,
+        ) {
             Ok(preview) => {
                 ui.data_mut(|data| data.insert_temp(id.with("preview"), preview));
             }
@@ -511,7 +522,18 @@ fn link(app: &mut SlideApp, ui: &mut Ui) {
             let category_keys = record["categoryKeysRange"].as_str().unwrap_or_default();
             let series_keys = record["seriesKeysRange"].as_str().unwrap_or_default();
             let chart_kind = chart_for_id(app, chart_id).map_or(ChartType::Column, |chart| chart.kind);
-            match read_workbook_preview(stored_path, stored_sheet, stored_range, stored_period, stored_unit, category_keys, series_keys, chart_kind) {
+            match read_workbook_preview(
+                stored_path,
+                WorkbookCells {
+                    sheet: stored_sheet,
+                    range: stored_range,
+                    period_cell: stored_period,
+                    unit_cell: stored_unit,
+                    category_keys_range: category_keys,
+                    series_keys_range: series_keys,
+                },
+                chart_kind,
+            ) {
                 Ok(preview) => apply_workbook_preview(app, chart_id, &preview),
                 Err(error) => {
                     let _ = app.run("chart.linkAttempt", json!({"id": chart_id, "attempt": {"status": "failed", "reason": error}}));
@@ -908,7 +930,18 @@ fn read_workbook_batch_preview(
                 ShapeKind::Chart(chart) => chart.kind,
                 _ => ChartType::Column,
             };
-            match read_workbook_preview(replacement_path, sheet, range, period, unit, category_keys, series_keys, chart_kind) {
+            match read_workbook_preview(
+                replacement_path,
+                WorkbookCells {
+                    sheet,
+                    range,
+                    period_cell: period,
+                    unit_cell: unit,
+                    category_keys_range: category_keys,
+                    series_keys_range: series_keys,
+                },
+                chart_kind,
+            ) {
                 Ok(preview)
                     if matches!(&shape.kind, ShapeKind::Chart(chart) if chart.kind == ChartType::BarMekko) && preview.category_widths.is_none() =>
                 {
@@ -1233,24 +1266,26 @@ fn match_labels(old: &[String], new: &[String]) -> LabelMatches {
 }
 
 fn match_labels_or_ids(old: &[String], new: &[String], old_ids: &[String], new_ids: &[String]) -> LabelMatches {
-    if old_ids.len() == old.len() && new_ids.len() == new.len() && !old_ids.is_empty() {
-        if let (Some(old_positions), Some(new_positions)) = (unique_label_positions(old_ids), unique_label_positions(new_ids)) {
-            let pairs = old_ids
-                .iter()
-                .enumerate()
-                .filter_map(|(old_index, id)| new_positions.get(id.as_str()).map(|new_index| (old_index, *new_index)))
-                .collect::<Vec<_>>();
-            let moved = pairs.iter().filter(|(old_index, new_index)| old_index != new_index).count();
-            let _ = old_positions;
-            return LabelMatches {
-                added: new.len().saturating_sub(pairs.len()),
-                removed: old.len().saturating_sub(pairs.len()),
-                pairs,
-                moved,
-                position_changes: 0,
-                used_positions: false,
-            };
-        }
+    if old_ids.len() == old.len()
+        && new_ids.len() == new.len()
+        && !old_ids.is_empty()
+        && let (Some(old_positions), Some(new_positions)) = (unique_label_positions(old_ids), unique_label_positions(new_ids))
+    {
+        let pairs = old_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(old_index, id)| new_positions.get(id.as_str()).map(|new_index| (old_index, *new_index)))
+            .collect::<Vec<_>>();
+        let moved = pairs.iter().filter(|(old_index, new_index)| old_index != new_index).count();
+        let _ = old_positions;
+        return LabelMatches {
+            added: new.len().saturating_sub(pairs.len()),
+            removed: old.len().saturating_sub(pairs.len()),
+            pairs,
+            moved,
+            position_changes: 0,
+            used_positions: false,
+        };
     }
     match_labels(old, new)
 }
@@ -1265,16 +1300,21 @@ fn unique_label_positions(labels: &[String]) -> Option<std::collections::HashMap
     Some(positions)
 }
 
-fn read_workbook_preview(
-    path: &str,
-    sheet: &str,
-    range: &str,
-    period_cell: &str,
-    unit_cell: &str,
-    category_keys_range: &str,
-    series_keys_range: &str,
-    chart_kind: ChartType,
-) -> Result<WorkbookPreview, String> {
+/// Where a linked chart's data sits in its workbook: the sheet and data range, and the optional
+/// cells and ranges holding the reporting period, the unit, and the category and series keys (an
+/// empty string when there is none).
+#[derive(Clone, Copy)]
+struct WorkbookCells<'a> {
+    sheet: &'a str,
+    range: &'a str,
+    period_cell: &'a str,
+    unit_cell: &'a str,
+    category_keys_range: &'a str,
+    series_keys_range: &'a str,
+}
+
+fn read_workbook_preview(path: &str, cells: WorkbookCells<'_>, chart_kind: ChartType) -> Result<WorkbookPreview, String> {
+    let WorkbookCells { sheet, range, period_cell, unit_cell, category_keys_range, series_keys_range } = cells;
     if path.trim().is_empty() || sheet.trim().is_empty() || range.trim().is_empty() {
         return Err("Choose a workbook and enter its sheet name and cell range.".into());
     }
@@ -1293,7 +1333,7 @@ fn read_workbook_preview(
     }
     let response = deckcraft_xlsx_source::read_xlsx_references(std::path::Path::new(path), &references, MAX_WORKBOOK_LINK_CELLS)
         .map_err(|error| error.to_string())?;
-    workbook_preview_from_response_for_kind(&response, sheet, range, period_cell, unit_cell, category_keys_range, series_keys_range, chart_kind)
+    workbook_preview_from_response_for_kind(&response, cells, chart_kind)
 }
 
 #[cfg(test)]
@@ -1306,44 +1346,22 @@ fn workbook_preview_from_response(
     category_keys_range: &str,
     series_keys_range: &str,
 ) -> Result<WorkbookPreview, String> {
-    workbook_preview_from_response_for_kind(response, sheet, range, period_cell, unit_cell, category_keys_range, series_keys_range, ChartType::Column)
-}
-
-#[cfg(test)]
-fn workbook_preview_from_response_with_width(
-    response: &Value,
-    sheet: &str,
-    range: &str,
-    period_cell: &str,
-    unit_cell: &str,
-    category_keys_range: &str,
-    series_keys_range: &str,
-    map_width: bool,
-) -> Result<WorkbookPreview, String> {
     workbook_preview_from_response_for_kind(
         response,
-        sheet,
-        range,
-        period_cell,
-        unit_cell,
-        category_keys_range,
-        series_keys_range,
-        if map_width { ChartType::BarMekko } else { ChartType::Column },
+        WorkbookCells { sheet, range, period_cell, unit_cell, category_keys_range, series_keys_range },
+        ChartType::Column,
     )
 }
 
-fn workbook_preview_from_response_for_kind(
-    response: &Value,
-    sheet: &str,
-    range: &str,
-    period_cell: &str,
-    unit_cell: &str,
-    category_keys_range: &str,
-    series_keys_range: &str,
-    chart_kind: ChartType,
-) -> Result<WorkbookPreview, String> {
+#[cfg(test)]
+fn workbook_preview_from_response_with_width(response: &Value, cells: WorkbookCells<'_>, map_width: bool) -> Result<WorkbookPreview, String> {
+    workbook_preview_from_response_for_kind(response, cells, if map_width { ChartType::BarMekko } else { ChartType::Column })
+}
+
+fn workbook_preview_from_response_for_kind(response: &Value, cells: WorkbookCells<'_>, chart_kind: ChartType) -> Result<WorkbookPreview, String> {
+    let WorkbookCells { sheet, range, period_cell, unit_cell, category_keys_range, series_keys_range } = cells;
     if matches!(chart_kind, ChartType::Scatter | ChartType::Bubble) {
-        return workbook_preview_xy_from_response(response, sheet, range, period_cell, unit_cell, category_keys_range, series_keys_range, chart_kind);
+        return workbook_preview_xy_from_response(response, cells, chart_kind);
     }
     let source = response.get("source").cloned().ok_or("workbook reader omitted file provenance")?;
     let item = response.get("items").and_then(Value::as_array).and_then(|items| items.first()).ok_or("workbook reader returned no range")?;
@@ -1500,16 +1518,8 @@ fn parse_xy_columns(headers: &[String], require_size: bool) -> Result<Vec<XyColu
     Ok(columns)
 }
 
-fn workbook_preview_xy_from_response(
-    response: &Value,
-    sheet: &str,
-    range: &str,
-    period_cell: &str,
-    unit_cell: &str,
-    category_keys_range: &str,
-    series_keys_range: &str,
-    chart_kind: ChartType,
-) -> Result<WorkbookPreview, String> {
+fn workbook_preview_xy_from_response(response: &Value, cells: WorkbookCells<'_>, chart_kind: ChartType) -> Result<WorkbookPreview, String> {
+    let WorkbookCells { sheet, range, period_cell, unit_cell, category_keys_range, series_keys_range } = cells;
     let source = response.get("source").cloned().ok_or("workbook reader omitted file provenance")?;
     let item = response.get("items").and_then(Value::as_array).and_then(|items| items.first()).ok_or("workbook reader returned no range")?;
     let cells =
@@ -1555,7 +1565,7 @@ fn workbook_preview_xy_from_response(
                 } else if !raw.is_null() {
                     return Err(format!("Row {}, column {} must contain a number or blank.", row_index + 1, role_column + 2));
                 }
-                series[series_index][field].as_array_mut().expect("parser creates mapped arrays").push(raw);
+                series[series_index][field].as_array_mut().ok_or("the parser lost a series value list")?.push(raw);
             }
         }
     }
@@ -1719,7 +1729,7 @@ fn parse_xy_tsv(text: &str, require_size: bool) -> Result<(Vec<String>, Vec<Valu
     if rows.len() < 2 {
         return Err("Enter at least one point row.".into());
     }
-    if rows.len() > MAX_PASTED_ROWS + 1 || rows.len().checked_mul(header.len()).map_or(true, |cells| cells > MAX_PASTED_CELLS) {
+    if rows.len() > MAX_PASTED_ROWS + 1 || rows.len().checked_mul(header.len()).is_none_or(|cells| cells > MAX_PASTED_CELLS) {
         return Err("Pasted data exceeds the row or cell limit.".into());
     }
     #[derive(Default)]
@@ -1800,7 +1810,7 @@ fn parse_xy_tsv(text: &str, require_size: bool) -> Result<(Vec<String>, Vec<Valu
                     }
                     json!(number)
                 };
-                series[series_index][field].as_array_mut().expect("parser creates role arrays").push(value);
+                series[series_index][field].as_array_mut().ok_or("the parser lost a series value list")?.push(value);
             }
         }
     }
@@ -1823,7 +1833,7 @@ fn parse_tsv_with_width(text: &str, map_width: bool) -> Result<(Vec<String>, Vec
     if rows.len() < 2 {
         return Err("Enter at least one category row.".into());
     }
-    if rows.len() > MAX_PASTED_ROWS + 1 || rows.len().checked_mul(header.len()).map_or(true, |cells| cells > MAX_PASTED_CELLS) {
+    if rows.len() > MAX_PASTED_ROWS + 1 || rows.len().checked_mul(header.len()).is_none_or(|cells| cells > MAX_PASTED_CELLS) {
         return Err("Pasted data exceeds the row or cell limit.".into());
     }
     let width_columns = if map_width {
@@ -1875,10 +1885,10 @@ fn parse_tsv_with_width(text: &str, map_width: bool) -> Result<(Vec<String>, Vec
                 if let Some(widths) = widths.as_mut() {
                     widths.push(json!(number));
                 }
-            } else if let Some(series_index) = series_columns.iter().position(|series_column| *series_column == column) {
-                if let Some(series) = values.get_mut(series_index) {
-                    series.push(value);
-                }
+            } else if let Some(series_index) = series_columns.iter().position(|series_column| *series_column == column)
+                && let Some(series) = values.get_mut(series_index)
+            {
+                series.push(value);
             }
         }
     }
@@ -1892,13 +1902,18 @@ fn parse_tsv_with_width(text: &str, map_width: bool) -> Result<(Vec<String>, Vec
 #[cfg(test)]
 mod tests {
     use super::{
-        CHART_GROUPS, MAX_PASTED_BYTES, chart_as_tsv, parse_tsv, parse_tsv_with_width, parse_xy_tsv, selected_text_shape,
+        CHART_GROUPS, MAX_PASTED_BYTES, WorkbookCells, chart_as_tsv, parse_tsv, parse_tsv_with_width, parse_xy_tsv, selected_text_shape,
         text_field_preview_from_response, workbook_preview_from_response, workbook_preview_from_response_for_kind,
         workbook_preview_from_response_with_width,
     };
     use crate::{Services, SlideApp};
     use deckcraft_engine::Session;
     use deckcraft_model::{Chart, chart::ChartType};
+
+    /// A sheet's data range with no check cells and no key ranges.
+    fn cells<'a>(sheet: &'a str, range: &'a str) -> WorkbookCells<'a> {
+        WorkbookCells { sheet, range, period_cell: "", unit_cell: "", category_keys_range: "", series_keys_range: "" }
+    }
 
     #[test]
     fn chart_type_picker_exposes_every_current_offline_chart_family() {
@@ -1984,10 +1999,10 @@ mod tests {
         let mut chart = Chart::sample(ChartType::Column);
         chart.series.truncate(1);
         chart.categories.truncate(1);
-        if let Some(series) = chart.series.first_mut() {
-            if let Some(first) = series.values.first_mut() {
-                *first = None;
-            }
+        if let Some(series) = chart.series.first_mut()
+            && let Some(first) = series.values.first_mut()
+        {
+            *first = None;
         }
         assert!(chart_as_tsv(&chart).lines().nth(1).is_some_and(|row| row.ends_with('\t')));
     }
@@ -2029,8 +2044,8 @@ mod tests {
                 [{"kind":"text","value":"B"},{"kind":"number","value":8.0},null,{"kind":"number","value":3.0}]
             ]}}]
         });
-        let preview = workbook_preview_from_response_for_kind(&response, "Summary", "A1:D3", "", "", "", "", ChartType::Bubble)
-            .expect("map explicit workbook roles");
+        let preview =
+            workbook_preview_from_response_for_kind(&response, cells("Summary", "A1:D3"), ChartType::Bubble).expect("map explicit workbook roles");
         assert_eq!(preview.categories, ["A", "B"]);
         assert_eq!(preview.series[0]["xValues"], serde_json::json!([2.0, 3.0]));
         assert_eq!(preview.series[0]["values"], serde_json::json!([12.0, 8.0]));
@@ -2039,8 +2054,8 @@ mod tests {
 
         let mut invalid = response.clone();
         invalid["items"][0]["snapshot"]["cells"][0][2]["value"] = serde_json::json!("North [X]");
-        assert!(workbook_preview_from_response_for_kind(&invalid, "Summary", "A1:D3", "", "", "", "", ChartType::Bubble).is_err());
-        assert!(workbook_preview_from_response_for_kind(&response, "Summary", "A1:D3", "", "", "", "", ChartType::Scatter).is_ok());
+        assert!(workbook_preview_from_response_for_kind(&invalid, cells("Summary", "A1:D3"), ChartType::Bubble).is_err());
+        assert!(workbook_preview_from_response_for_kind(&response, cells("Summary", "A1:D3"), ChartType::Scatter).is_ok());
     }
 
     #[test]
@@ -2289,8 +2304,7 @@ mod tests {
                 [{"kind":"text","value":"SMB"},{"kind":"number","value":10.0},{"kind":"number","value":30.0},{"kind":"number","value":40.0}]
             ]}}]
         });
-        let preview =
-            workbook_preview_from_response_with_width(&response, "Mekko", "A1:D3", "", "", "", "", true).expect("valid workbook Mekko data");
+        let preview = workbook_preview_from_response_with_width(&response, cells("Mekko", "A1:D3"), true).expect("valid workbook Mekko data");
         assert_eq!(preview.series.len(), 2, "Width is not a plotted data series");
         assert_eq!(preview.series[1]["name"], "Competitor");
         assert_eq!(preview.category_widths, Some(vec![serde_json::json!(100.0), serde_json::json!(40.0)]));

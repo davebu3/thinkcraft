@@ -192,6 +192,18 @@ fn split_label(name: &str) -> String {
     }
 }
 
+/// What a chart kind's own drawing gets: the chart, its transform, the plot area left by the title
+/// and legend, the base text size, the text colour and the editor's view of the chart.
+#[derive(Clone, Copy)]
+pub(crate) struct Plot<'a> {
+    pub(crate) chart: &'a Chart,
+    pub(crate) transform: Affine,
+    pub(crate) area: Rect,
+    pub(crate) base: f64,
+    pub(crate) text_col: Rgba,
+    pub(crate) edit: Edit<'a>,
+}
+
 pub(crate) struct LabelStyle {
     pub(crate) size: f64,
     pub(crate) align: Align,
@@ -200,21 +212,29 @@ pub(crate) struct LabelStyle {
     pub(crate) bold: bool,
 }
 
-pub(crate) fn label(ctx: &mut RenderContext, rctx: &Ctx, m: Affine, text: &str, r: Rect, style: LabelStyle) {
-    styled_label(ctx, rctx, m, text, r, style, None, None);
+/// A chart label: its text, the box it is laid out in and how it looks.
+pub(crate) struct Label<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) rect: Rect,
+    pub(crate) style: LabelStyle,
 }
 
-fn styled_label(
-    ctx: &mut RenderContext,
-    rctx: &Ctx,
-    m: Affine,
-    text: &str,
-    r: Rect,
-    style: LabelStyle,
-    font: Option<&str>,
-    selection: Option<(Edit<'_>, ChartElement)>,
-) {
+/// The chart element a label belongs to, for the editor's hit regions, and the font its element
+/// style gives it.
+pub(crate) struct Selection<'a> {
+    pub(crate) edit: Edit<'a>,
+    pub(crate) element: ChartElement,
+    pub(crate) font: Option<&'a str>,
+}
+
+pub(crate) fn label(ctx: &mut RenderContext, rctx: &Ctx, m: Affine, text: &str, r: Rect, style: LabelStyle) {
+    styled_label(ctx, rctx, m, Label { text, rect: r, style }, None);
+}
+
+fn styled_label(ctx: &mut RenderContext, rctx: &Ctx, m: Affine, label: Label<'_>, selection: Option<Selection<'_>>) {
+    let Label { text, rect: r, style } = label;
     let LabelStyle { size, align, anchor, col, bold } = style;
+    let font = selection.as_ref().and_then(|selection| selection.font);
     let mut body = TextBody::from_text(text);
     body.body.inset_l = Some(0.0);
     body.body.inset_r = Some(0.0);
@@ -241,7 +261,7 @@ fn styled_label(
         &body,
         &deckcraft_text::Opts { rect: r, fields: &deckcraft_text::NoFields, prompt_color: None, no_shrink: false },
     );
-    if let Some((edit, element)) = selection.filter(|(edit, _)| edit.capture.is_some()) {
+    if let Some(Selection { edit, element, .. }) = selection.filter(|selection| selection.edit.capture.is_some()) {
         let text_transform = crate::text_transform(m, r, layout.rotation);
         for line in layout.lines.iter().filter(|line| line.extent.0 < line.extent.1) {
             let bounds = Rect::new(line.extent.0, line.top, line.extent.1, line.bottom);
@@ -372,6 +392,40 @@ pub fn default_text_color() -> ColorRef {
     ColorRef::scheme(SchemeSlot::Tx1).with(ColorTransform::LumMod(65000)).with(ColorTransform::LumOff(35000))
 }
 
+/// Draws the chart's title, centred across the chart's `width` at the top of `plot.area`, and
+/// returns the height it takes from the area (none when the chart has no title).
+fn draw_title(ctx: &mut RenderContext, rctx: &Ctx, plot: Plot<'_>, width: f64) -> f64 {
+    let Plot { chart: c, transform: m, area, base, text_col, edit } = plot;
+    let Some(text) = &c.title else { return 0.0 };
+    let size = edit.size(ChartElement::Title, c.title_size.unwrap_or(base * 1.4));
+    let rect = Rect::new(0.0, area.y0, width, area.y0 + size * 1.3);
+    let style = LabelStyle { size, align: Align::Center, anchor: Anchor::Top, col: text_col, bold: false };
+    edit.label(ctx, rctx, m, ChartElement::Title, Label { text, rect, style });
+    size * 1.7
+}
+
+/// Fills the chart or plot area `rect` with the colour its element style gives it, or else with the
+/// file's `fallback` fill; with neither, nothing is drawn.
+fn fill_area(ctx: &mut RenderContext, rctx: &Ctx, m: Affine, edit: Edit<'_>, element: ChartElement, rect: Rect, fallback: Option<&Fill>) {
+    let styled = edit.style(element).and_then(|style| style.color.clone()).map(Fill::solid);
+    if let Some(fill) = styled.as_ref().or(fallback) {
+        crate::paint::fill_path(ctx, rctx, fill, None, &rect.to_path(0.1), rect, m, deckcraft_geom::preset::FillMode::Norm, 1.0, rctx.pres);
+    }
+}
+
+/// Draws a chart whose kind lays out its own plot area, without value or category axes: pie and
+/// doughnut, funnel, treemap, sunburst, region map and radar. Returns false for other kinds, which
+/// draws nothing.
+fn draw_own_layout(ctx: &mut RenderContext, rctx: &Ctx, plot: Plot<'_>) -> bool {
+    match plot.chart.kind {
+        ChartType::Pie | ChartType::Doughnut => draw_pie(ctx, rctx, plot),
+        ChartType::Funnel | ChartType::Treemap | ChartType::Sunburst | ChartType::RegionMap => crate::chartex::draw(ctx, rctx, plot),
+        ChartType::Radar | ChartType::FilledRadar => crate::radar::draw(ctx, rctx, plot),
+        _ => return false,
+    }
+    true
+}
+
 fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<'_>) {
     let ChartFrame { transform: m, width: w, height: h, boxes, edit, synthetic } = frame;
     // Text without a colour of its own takes PowerPoint's default, the theme's text colour at
@@ -381,43 +435,19 @@ fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<
     let grid_col = Rgba::rgb(0xD9, 0xD9, 0xD9);
     let chart_area = Rect::new(0.0, 0.0, w, h);
     edit.rect(ChartElement::ChartArea, chart_area, None);
-    let chart_fill = edit.style(ChartElement::ChartArea).and_then(|style| style.color.clone()).map(Fill::solid);
-    if let Some(f) = chart_fill.as_ref().or(c.chart_fill.as_ref()) {
-        crate::paint::fill_path(ctx, rctx, f, None, &chart_area.to_path(0.1), chart_area, m, deckcraft_geom::preset::FillMode::Norm, 1.0, rctx.pres);
-    }
+    fill_area(ctx, rctx, m, edit, ChartElement::ChartArea, chart_area, c.chart_fill.as_ref());
     // The file's text sizes when it has them (PowerPoint draws chart text at them); otherwise a size
     // that suits the chart.
     let base = c.text_size.unwrap_or_else(|| (h.min(w) / 22.0).clamp(7.0, 18.0));
-    let title_size = edit.size(ChartElement::Title, c.title_size.unwrap_or(base * 1.4));
     let mut area = Rect::new(w * 0.04, h * 0.04, w * 0.96, h * 0.96);
-    if let Some(t) = &c.title {
-        edit.label(
-            ctx,
-            rctx,
-            m,
-            ChartElement::Title,
-            t,
-            Rect::new(0.0, area.y0, w, area.y0 + title_size * 1.3),
-            LabelStyle { size: title_size, align: Align::Center, anchor: Anchor::Top, col: text_col, bold: false },
-        );
-        area.y0 += title_size * 1.7;
-    }
+    area.y0 += draw_title(ctx, rctx, Plot { chart: c, transform: m, area, base, text_col, edit }, w);
     let pie = matches!(c.kind, ChartType::Pie | ChartType::Doughnut);
     // Legend placed by `c:legendPos`.
     let waterfall = c.kind == ChartType::Waterfall;
     // Each legend entry: its name, its key's paint and the key's outline.
     let legend_items = build_legend_items(rctx, c, pie, waterfall);
     area = draw_legend(ctx, &LegendDraw { rctx, chart: c, transform: m, items: &legend_items, base, text_color: text_col, width: w, edit }, area);
-    if pie {
-        draw_pie(ctx, rctx, c, m, area, base, text_col, edit);
-        return;
-    }
-    if matches!(c.kind, ChartType::Funnel | ChartType::Treemap | ChartType::Sunburst | ChartType::RegionMap) {
-        crate::chartex::draw(ctx, rctx, c, m, area, base, text_col, edit);
-        return;
-    }
-    if matches!(c.kind, ChartType::Radar | ChartType::FilledRadar) {
-        crate::radar::draw(ctx, rctx, c, m, area, base, text_col, edit);
+    if draw_own_layout(ctx, rctx, Plot { chart: c, transform: m, area, base, text_col, edit }) {
         return;
     }
     let combo = c.kind == ChartType::Combo;
@@ -426,7 +456,7 @@ fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<
     let horiz = if combo { bar_kind.is_some_and(ChartType::horizontal) } else { c.kind.horizontal() };
     area = draw_axis_titles(ctx, rctx, &AxisTitleDrawing { chart: c, transform: m, base, text_color: text_col, horiz, edit }, area);
     if matches!(c.kind, ChartType::PercentMekko | ChartType::BarMekko) {
-        draw_mekko(ctx, rctx, c, m, area, base, text_col, edit);
+        draw_mekko(ctx, rctx, Plot { chart: c, transform: m, area, base, text_col, edit });
         return;
     }
     // As many major units as the value axis has room for labels (PowerPoint's automatic unit).
@@ -469,10 +499,7 @@ fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<
         Rect::new(area.x0 + gutter, area.y0, area.x1 - gutter_r, area.y1 - base * 1.8)
     };
     edit.rect(ChartElement::PlotArea, plot, None);
-    let plot_fill = edit.style(ChartElement::PlotArea).and_then(|style| style.color.clone()).map(Fill::solid);
-    if let Some(f) = plot_fill.as_ref().or(c.plot_fill.as_ref()) {
-        crate::paint::fill_path(ctx, rctx, f, None, &plot.to_path(0.1), plot, m, deckcraft_geom::preset::FillMode::Norm, 1.0, rctx.pres);
-    }
+    fill_area(ctx, rctx, m, edit, ChartElement::PlotArea, plot, c.plot_fill.as_ref());
     let span = positive_span(max - min);
     let value_length = if horiz { plot.width() } else { plot.height() };
     let primary_drag = ValueScale { min, max, log: log.map(|(base, _)| base), broken: axis_break, length: value_length, horizontal: horiz };
@@ -695,7 +722,8 @@ fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<
     annotations::draw_labels(ctx, rctx, &mark_drawing, mark_labels);
 }
 
-fn draw_mekko(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64, text_col: Rgba, edit: Edit<'_>) {
+fn draw_mekko(ctx: &mut RenderContext, rctx: &Ctx, plot: Plot<'_>) {
+    let Plot { chart: c, transform: m, area, base, text_col, edit } = plot;
     let Ok(layout) = c.mekko_layout() else { return };
     let percent = c.kind == ChartType::PercentMekko;
     let max =
@@ -705,10 +733,7 @@ fn draw_mekko(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: R
         return;
     }
     edit.rect(ChartElement::PlotArea, plot, None);
-    let fill = edit.style(ChartElement::PlotArea).and_then(|style| style.color.clone()).map(Fill::solid);
-    if let Some(fill) = fill.as_ref().or(c.plot_fill.as_ref()) {
-        crate::paint::fill_path(ctx, rctx, fill, None, &plot.to_path(0.1), plot, m, deckcraft_geom::preset::FillMode::Norm, 1.0, rctx.pres);
-    }
+    fill_area(ctx, rctx, m, edit, ChartElement::PlotArea, plot, c.plot_fill.as_ref());
     let ticks = if percent {
         vec![0.0, 0.25, 0.5, 0.75, 1.0]
     } else {
@@ -722,9 +747,11 @@ fn draw_mekko(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: R
             rctx,
             m,
             ChartElement::ValueAxis { secondary: false },
-            &c.axis_label(false, value),
-            Rect::new(area.x0, y - base, plot.x0 - base * 0.35, y + base),
-            LabelStyle { size: base, align: Align::Right, anchor: Anchor::Middle, col: text_col, bold: false },
+            Label {
+                text: &c.axis_label(false, value),
+                rect: Rect::new(area.x0, y - base, plot.x0 - base * 0.35, y + base),
+                style: LabelStyle { size: base, align: Align::Right, anchor: Anchor::Middle, col: text_col, bold: false },
+            },
         );
         if c.gridlines {
             let mut line = BezPath::new();
@@ -754,9 +781,11 @@ fn draw_mekko(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: R
             m,
             ChartElement::CategoryLabel { index: category_index },
             Some(ChartElement::CategoryAxis),
-            category_name,
-            Rect::new(x0, plot.y1 + base * 0.15, x1, area.y1),
-            LabelStyle { size: base, align: Align::Center, anchor: Anchor::Top, col: text_col, bold: false },
+            Label {
+                text: category_name,
+                rect: Rect::new(x0, plot.y1 + base * 0.15, x1, area.y1),
+                style: LabelStyle { size: base, align: Align::Center, anchor: Anchor::Top, col: text_col, bold: false },
+            },
         );
         for (series_index, (start, end)) in category.segments.iter().enumerate() {
             let y0 = plot.y1 - (end / max).clamp(0.0, 1.0) * plot.height();
@@ -793,9 +822,17 @@ fn draw_mekko(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: R
                     rctx,
                     m,
                     ChartElement::DataLabel { series: series_index, point: category_index },
-                    &label_text,
-                    rect,
-                    LabelStyle { size: base.min(rect.height() * 0.65), align: Align::Center, anchor: Anchor::Middle, col: Rgba::WHITE, bold: false },
+                    Label {
+                        text: &label_text,
+                        rect,
+                        style: LabelStyle {
+                            size: base.min(rect.height() * 0.65),
+                            align: Align::Center,
+                            anchor: Anchor::Middle,
+                            col: Rgba::WHITE,
+                            bold: false,
+                        },
+                    },
                 );
             }
         }
@@ -888,9 +925,11 @@ fn draw_legend(ctx: &mut RenderContext, draw: &LegendDraw<'_, '_>, mut area: Rec
             m,
             element,
             Some(ChartElement::Legend),
-            name,
-            Rect::new(x + sz, y, x + sz + tw, y + sz * 1.3),
-            LabelStyle { size: sz, align: Align::Left, anchor: Anchor::Middle, col, bold },
+            Label {
+                text: name,
+                rect: Rect::new(x + sz, y, x + sz + tw, y + sz * 1.3),
+                style: LabelStyle { size: sz, align: Align::Left, anchor: Anchor::Middle, col, bold },
+            },
         );
         if vertical {
             y += sz * 1.5;
@@ -1037,9 +1076,11 @@ fn draw_gridlines(ctx: &mut RenderContext, draw: &GridlineDrawing<'_, '_>) {
                 rctx,
                 m,
                 ChartElement::ValueAxis { secondary: false },
-                &text,
-                Rect::new(pos - 30.0, plot.y1 + 2.0, pos + 30.0, plot.y1 + base * 1.5),
-                LabelStyle { size: base, align: Align::Center, anchor: Anchor::Top, col: text_col, bold: false },
+                Label {
+                    text: &text,
+                    rect: Rect::new(pos - 30.0, plot.y1 + 2.0, pos + 30.0, plot.y1 + base * 1.5),
+                    style: LabelStyle { size: base, align: Align::Center, anchor: Anchor::Top, col: text_col, bold: false },
+                },
             );
         } else {
             g.move_to((plot.x0, pos));
@@ -1049,9 +1090,11 @@ fn draw_gridlines(ctx: &mut RenderContext, draw: &GridlineDrawing<'_, '_>) {
                 rctx,
                 m,
                 ChartElement::ValueAxis { secondary: false },
-                &text,
-                Rect::new(area.x0, pos - base, plot.x0 - base * 0.4, pos + base),
-                LabelStyle { size: base, align: Align::Right, anchor: Anchor::Middle, col: text_col, bold: false },
+                Label {
+                    text: &text,
+                    rect: Rect::new(area.x0, pos - base, plot.x0 - base * 0.4, pos + base),
+                    style: LabelStyle { size: base, align: Align::Right, anchor: Anchor::Middle, col: text_col, bold: false },
+                },
             );
         }
         if c.gridlines {
@@ -1071,9 +1114,11 @@ fn draw_gridlines(ctx: &mut RenderContext, draw: &GridlineDrawing<'_, '_>) {
                 rctx,
                 m,
                 ChartElement::ValueAxis { secondary: true },
-                &c.axis_label(true, v),
-                Rect::new(plot.x1 + base * 0.4, pos - base, area.x1, pos + base),
-                LabelStyle { size: base, align: Align::Left, anchor: Anchor::Middle, col: text_col, bold: false },
+                Label {
+                    text: &c.axis_label(true, v),
+                    rect: Rect::new(plot.x1 + base * 0.4, pos - base, area.x1, pos + base),
+                    style: LabelStyle { size: base, align: Align::Left, anchor: Anchor::Middle, col: text_col, bold: false },
+                },
             );
         }
     }
@@ -1117,9 +1162,11 @@ fn draw_category_labels(ctx: &mut RenderContext, draw: &CategoryLabelDrawing<'_,
                 rctx,
                 m,
                 ChartElement::CategoryAxis,
-                &fmt_num(v),
-                Rect::new(pos - 30.0, plot.y1 + 3.0, pos + 30.0, plot.y1 + base * 1.6),
-                LabelStyle { size: base, align: Align::Center, anchor: Anchor::Top, col: text_col, bold: false },
+                Label {
+                    text: &fmt_num(v),
+                    rect: Rect::new(pos - 30.0, plot.y1 + 3.0, pos + 30.0, plot.y1 + base * 1.6),
+                    style: LabelStyle { size: base, align: Align::Center, anchor: Anchor::Top, col: text_col, bold: false },
+                },
             );
         }
     }
@@ -1135,9 +1182,11 @@ fn draw_category_labels(ctx: &mut RenderContext, draw: &CategoryLabelDrawing<'_,
                 m,
                 element,
                 (!draw.synthetic).then_some(ChartElement::CategoryAxis),
-                name,
-                Rect::new(area.x0, mid - base, plot.x0 - base * 0.4, mid + base),
-                LabelStyle { size: base, align: Align::Right, anchor: Anchor::Middle, col: text_col, bold: false },
+                Label {
+                    text: name,
+                    rect: Rect::new(area.x0, mid - base, plot.x0 - base * 0.4, mid + base),
+                    style: LabelStyle { size: base, align: Align::Right, anchor: Anchor::Middle, col: text_col, bold: false },
+                },
             );
         } else {
             let text = if wraps { split_label(name) } else { name.clone() };
@@ -1147,9 +1196,11 @@ fn draw_category_labels(ctx: &mut RenderContext, draw: &CategoryLabelDrawing<'_,
                 m,
                 element,
                 (!draw.synthetic).then_some(ChartElement::CategoryAxis),
-                &text,
-                Rect::new(mid - band / 2.0, plot.y1 + 3.0, mid + band / 2.0, plot.y1 + base * if wraps { 2.8 } else { 1.6 }),
-                LabelStyle { size: base, align: Align::Center, anchor: Anchor::Top, col: text_col, bold: false },
+                Label {
+                    text: &text,
+                    rect: Rect::new(mid - band / 2.0, plot.y1 + 3.0, mid + band / 2.0, plot.y1 + base * if wraps { 2.8 } else { 1.6 }),
+                    style: LabelStyle { size: base, align: Align::Center, anchor: Anchor::Top, col: text_col, bold: false },
+                },
             );
         }
     }
@@ -1182,9 +1233,7 @@ fn draw_axis_titles(ctx: &mut RenderContext, rctx: &Ctx, draw: &AxisTitleDrawing
             rctx,
             m,
             ChartElement::AxisTitle { vertical: false },
-            t,
-            r,
-            LabelStyle { size: base, align: Align::Center, anchor: Anchor::Bottom, col: text_col, bold: true },
+            Label { text: t, rect: r, style: LabelStyle { size: base, align: Align::Center, anchor: Anchor::Bottom, col: text_col, bold: true } },
         );
         area.y1 -= band_h + base * 0.3;
     }
@@ -1197,9 +1246,11 @@ fn draw_axis_titles(ctx: &mut RenderContext, rctx: &Ctx, draw: &AxisTitleDrawing
             rctx,
             turned,
             ChartElement::AxisTitle { vertical: true },
-            t,
-            Rect::new(-half, -band_h / 2.0, half, band_h / 2.0),
-            LabelStyle { size: base, align: Align::Center, anchor: Anchor::Middle, col: text_col, bold: true },
+            Label {
+                text: t,
+                rect: Rect::new(-half, -band_h / 2.0, half, band_h / 2.0),
+                style: LabelStyle { size: base, align: Align::Center, anchor: Anchor::Middle, col: text_col, bold: true },
+            },
         );
         area.x0 += band_h + base * 0.3;
     }
@@ -1251,6 +1302,84 @@ struct LineDrawing<'a, 'ctx> {
     secondary_drag: Option<ValueScale>,
 }
 
+/// For each of the first `ncat` categories, the largest 100% stacked area value and the sum of the
+/// category's 100% stacked area values divided by that largest one (0 when there is none).
+fn percent_area_scales(c: &Chart, ncat: usize) -> Vec<(f64, f64)> {
+    (0..ncat)
+        .map(|category| {
+            let values = || {
+                c.series
+                    .iter()
+                    .filter(|series| c.series_kind(series) == ChartType::PercentArea)
+                    .filter_map(move |series| series.values.get(category).copied().flatten())
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+            };
+            let largest = values().fold(0.0_f64, f64::max);
+            let scaled_total = if largest > 0.0 { values().map(|value| value / largest).sum() } else { 0.0 };
+            (largest, scaled_total)
+        })
+        .collect()
+}
+
+/// One line, area or scatter series as `draw_lines` placed it: each point, and for each the
+/// category, its own value, its value as plotted (stacked or scaled) and whether it is visible.
+struct LinePoints<'a> {
+    index: usize,
+    series: &'a deckcraft_model::chart::Series,
+    kind: ChartType,
+    secondary: bool,
+    color: Rgba,
+    points: &'a [Point],
+    values: &'a [(usize, f64, f64, bool)],
+}
+
+/// Draws a placed series' point markers and value labels, and gives the editor each point.
+fn draw_line_points(ctx: &mut RenderContext, draw: &LineDrawing<'_, '_>, line: &LinePoints<'_>) {
+    let LinePoints { index: si, series: s, kind, secondary: sec, color: col, points: pts, values } = *line;
+    let (c, rctx, m, base, edit) = (draw.chart, draw.rctx, draw.transform, draw.base, draw.edit);
+    let normal_marker = matches!(kind, ChartType::LineMarkers | ChartType::Scatter | ChartType::Bubble);
+    let value_scale = if sec { draw.secondary_drag.unwrap_or(draw.primary_drag) } else { draw.primary_drag };
+    for (q, &(i, raw, plotted, _)) in pts.iter().zip(values).filter(|(_, (_, _, _, visible))| *visible) {
+        let element = ChartElement::Point { series: si, point: i };
+        let draw_marker = normal_marker || edit.style(element).is_some_and(|style| style.color.is_some() || style.size.is_some());
+        let radius = (edit.size(element, 7.0) * 0.5).clamp(0.5, 100.0);
+        let marker = kurbo::Circle::new(*q, radius);
+        if draw_marker {
+            ctx.set_transform(m);
+            ctx.set_paint(color(edit.ink(rctx, element, col), 1.0));
+            ctx.fill_path(&marker.to_path(0.1));
+        }
+        if !draw.synthetic {
+            let drag = (kind != ChartType::PercentArea).then(|| value_scale.drag(raw, plotted)).flatten();
+            if draw_marker {
+                edit.fill(element, &marker.to_path(0.1), drag);
+            } else {
+                edit.rect(element, Rect::from_center_size(*q, (3.0, 3.0)), drag);
+            }
+        }
+    }
+    // A line series that asks for value labels (`c:dLbls/c:showVal`) shows each point's value
+    // just above it, as bars do theirs (#2066). Area series keep none (theirs sit inside the
+    // area), and scatter and bubble series, which also come here, are left as they were.
+    if matches!(kind, ChartType::Line | ChartType::LineMarkers | ChartType::StackedLine) && c.series_data_labels(s) {
+        let gap = base * 0.3 + 3.5;
+        for (q, &(i, v, _, _)) in pts.iter().zip(values).filter(|(_, (_, _, _, visible))| *visible) {
+            let labels_edit = if draw.synthetic { Edit { capture: None, ..edit } } else { edit };
+            labels_edit.label(
+                ctx,
+                rctx,
+                m,
+                ChartElement::DataLabel { series: si, point: i },
+                Label {
+                    text: &c.data_label(s, v),
+                    rect: Rect::new(q.x - 40.0, q.y - gap - base * 1.4, q.x + 40.0, q.y - gap),
+                    style: LabelStyle { size: base * 0.9, align: Align::Center, anchor: Anchor::Bottom, col: draw.text_color, bold: false },
+                },
+            );
+        }
+    }
+}
+
 fn draw_lines(ctx: &mut RenderContext, draw: &mut LineDrawing<'_, '_>, chart_marks: &mut annotations::PlottedPoints) {
     let c = draw.chart;
     let rctx = draw.rctx;
@@ -1263,32 +1392,9 @@ fn draw_lines(ctx: &mut RenderContext, draw: &mut LineDrawing<'_, '_>, chart_mar
     let to_axis = draw.to_axis;
     let zero = draw.zero;
     let base = draw.base;
-    let err_marks = &mut draw.error_marks;
     let edit = draw.edit;
     let mut acc = vec![0.0; ncat];
-    let percent_scales: Vec<(f64, f64)> = (0..ncat)
-        .map(|category| {
-            let largest = c
-                .series
-                .iter()
-                .filter(|series| c.series_kind(series) == ChartType::PercentArea)
-                .filter_map(|series| series.values.get(category).copied().flatten())
-                .filter(|value| value.is_finite() && *value >= 0.0)
-                .fold(0.0_f64, f64::max);
-            let scaled_total = if largest > 0.0 {
-                c.series
-                    .iter()
-                    .filter(|series| c.series_kind(series) == ChartType::PercentArea)
-                    .filter_map(|series| series.values.get(category).copied().flatten())
-                    .filter(|value| value.is_finite() && *value >= 0.0)
-                    .map(|value| value / largest)
-                    .sum()
-            } else {
-                0.0
-            };
-            (largest, scaled_total)
-        })
-        .collect();
+    let percent_scales = percent_area_scales(c, ncat);
     for (si, s) in c.series.iter().enumerate() {
         let kind = c.series_kind(s);
         if kind.is_bar_like() || kind == ChartType::Stock {
@@ -1337,7 +1443,7 @@ fn draw_lines(ctx: &mut RenderContext, draw: &mut LineDrawing<'_, '_>, chart_mar
                 _ => plot.x0 + band * (slot(i) + 0.5),
             };
             if let Some((lo, hi)) = s.error_bars.as_ref().and_then(|e| series_stats.as_ref().and_then(|st| e.range_in(st, i, v))) {
-                err_marks.push((x, to_axis(sec, lo), to_axis(sec, hi), base * 0.4, s.error_bars.as_ref().is_some_and(|e| e.end_cap)));
+                draw.error_marks.push((x, to_axis(sec, lo), to_axis(sec, hi), base * 0.4, s.error_bars.as_ref().is_some_and(|e| e.end_cap)));
             }
             let point = Point::new(x, to_axis(sec, v));
             if (draw.visible_value)(v) {
@@ -1385,45 +1491,7 @@ fn draw_lines(ctx: &mut RenderContext, draw: &mut LineDrawing<'_, '_>, chart_mar
                 edit.clipped_stroke(series_element, &p, lw, None, clip);
             }
         }
-        let normal_marker = matches!(kind, ChartType::LineMarkers | ChartType::Scatter | ChartType::Bubble);
-        let value_scale = if sec { draw.secondary_drag.unwrap_or(draw.primary_drag) } else { draw.primary_drag };
-        for (q, &(i, raw, plotted, _)) in pts.iter().zip(&values).filter(|(_, (_, _, _, visible))| *visible) {
-            let element = ChartElement::Point { series: si, point: i };
-            let draw_marker = normal_marker || edit.style(element).is_some_and(|style| style.color.is_some() || style.size.is_some());
-            let radius = (edit.size(element, 7.0) * 0.5).clamp(0.5, 100.0);
-            let marker = kurbo::Circle::new(*q, radius);
-            if draw_marker {
-                ctx.set_transform(m);
-                ctx.set_paint(color(edit.ink(rctx, element, col), 1.0));
-                ctx.fill_path(&marker.to_path(0.1));
-            }
-            if !draw.synthetic {
-                let drag = (kind != ChartType::PercentArea).then(|| value_scale.drag(raw, plotted)).flatten();
-                if draw_marker {
-                    edit.fill(element, &marker.to_path(0.1), drag);
-                } else {
-                    edit.rect(element, Rect::from_center_size(*q, (3.0, 3.0)), drag);
-                }
-            }
-        }
-        // A line series that asks for value labels (`c:dLbls/c:showVal`) shows each point's value
-        // just above it, as bars do theirs (#2066). Area series keep none (theirs sit inside the
-        // area), and scatter and bubble series, which also come here, are left as they were.
-        if matches!(kind, ChartType::Line | ChartType::LineMarkers | ChartType::StackedLine) && c.series_data_labels(s) {
-            let gap = base * 0.3 + 3.5;
-            for (q, &(i, v, _, _)) in pts.iter().zip(&values).filter(|(_, (_, _, _, visible))| *visible) {
-                let labels_edit = if draw.synthetic { Edit { capture: None, ..edit } } else { edit };
-                labels_edit.label(
-                    ctx,
-                    rctx,
-                    m,
-                    ChartElement::DataLabel { series: si, point: i },
-                    &c.data_label(s, v),
-                    Rect::new(q.x - 40.0, q.y - gap - base * 1.4, q.x + 40.0, q.y - gap),
-                    LabelStyle { size: base * 0.9, align: Align::Center, anchor: Anchor::Bottom, col: draw.text_color, bold: false },
-                );
-            }
-        }
+        draw_line_points(ctx, draw, &LinePoints { index: si, series: s, kind, secondary: sec, color: col, points: &pts, values: &values });
     }
 }
 
@@ -1441,7 +1509,6 @@ fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>, chart_marks: &m
     let to_v = draw.to_v;
     let to_axis = draw.to_axis;
     let base = draw.base;
-    let text_col = draw.text_color;
     let edit = draw.edit;
     let mut err_marks: Vec<(f64, f64, f64, f64, bool)> = vec![];
     if let Some(bk) = bar_kind {
@@ -1460,16 +1527,7 @@ fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>, chart_marks: &m
         // Error bars need each series' mean and spread: worked out once, not per point.
         let stats: Vec<deckcraft_model::chart::SeriesStats> = bars.iter().map(|(_, s)| deckcraft_model::chart::SeriesStats::of(&s.values)).collect();
         // Each series' per-point fills by point (the first for a point wins), not searched per bar.
-        let point_fills: Vec<HashMap<usize, &Fill>> = bars
-            .iter()
-            .map(|(_, s)| {
-                let mut m = HashMap::new();
-                for (k, f) in &s.point_fills {
-                    m.entry(*k).or_insert(f);
-                }
-                m
-            })
-            .collect();
+        let point_fills: Vec<HashMap<usize, &Fill>> = bars.iter().map(|(_, s)| point_fill_map(s)).collect();
         // A waterfall's running bars, worked out once for all its categories.
         let waterfall_bars = if waterfall { c.waterfall_bars() } else { Vec::new() };
         for i in 0..ncat {
@@ -1490,15 +1548,7 @@ fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>, chart_marks: &m
                 let (a, b) = if waterfall {
                     waterfall_bars.get(i).copied().unwrap_or_default()
                 } else if stacked {
-                    if v >= 0.0 {
-                        let r = (pos_acc, pos_acc + v);
-                        pos_acc += v;
-                        r
-                    } else {
-                        let r = (neg_acc + v, neg_acc);
-                        neg_acc += v;
-                        r
-                    }
+                    stack_value(v, &mut pos_acc, &mut neg_acc)
                 } else {
                     (0.0f64.min(v), 0.0f64.max(v))
                 };
@@ -1509,11 +1559,7 @@ fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>, chart_marks: &m
                 }
                 .abs();
                 let width = edit.size(element, edit.size(series_element, bar)).clamp(0.25, band.abs().max(0.25));
-                let r = if horiz {
-                    Rect::new(r.x0, r.center().y - width * 0.5, r.x1, r.center().y + width * 0.5)
-                } else {
-                    Rect::new(r.center().x - width * 0.5, r.y0, r.center().x + width * 0.5, r.y1)
-                };
+                let r = with_thickness(r, width, horiz);
                 let end = if waterfall || v >= 0.0 { b } else { a };
                 if (draw.visible_value)(end) {
                     let point = if horiz { Point::new(to_v(end), r.center().y) } else { Point::new(r.center().x, to_axis(sec, end)) };
@@ -1534,13 +1580,7 @@ fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>, chart_marks: &m
                 // A waterfall colours increases, decreases and totals, and joins each bar's end
                 // to the next bar's start.
                 let paint = if waterfall {
-                    let slot = if c.subtotals.contains(&i) {
-                        2
-                    } else if b < a {
-                        1
-                    } else {
-                        0
-                    };
+                    let slot = waterfall_color_slot(c, i, a, b);
                     Paint::Color(edit.ink(rctx, element, edit.ink(rctx, series_element, series_color(rctx, c, slot))))
                 } else {
                     bar_paint(rctx, c, *si, i, s, point_fills.get(bi))
@@ -1554,21 +1594,11 @@ fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>, chart_marks: &m
                     }
                 }
                 fill_with(ctx, &paint, r.abs(), m);
-                if !waterfall && let Some((oc, ow)) = bar_outline(rctx, s).filter(|o| o.1 > 0.0) {
-                    ctx.set_transform(m);
-                    ctx.set_paint(color(oc, 1.0));
-                    ctx.set_stroke(kurbo::Stroke::new(ow));
-                    ctx.stroke_path(&r.abs().to_path(0.1));
+                if !waterfall {
+                    stroke_bar_outline(ctx, rctx, s, r.abs(), m);
                 }
                 if waterfall && i + 1 < waterfall_bars.len() && !horiz {
-                    let y = to_v(b);
-                    let (edge, distance) = if c.cat_reversed { (r.x0, bar - band) } else { (r.x1, band - bar) };
-                    let mut j = BezPath::new();
-                    j.move_to((edge, y));
-                    j.line_to((edge + distance, y));
-                    ctx.set_paint(color(Rgba::rgb(0xA6, 0xA6, 0xA6), 1.0));
-                    ctx.set_stroke(kurbo::Stroke::new(0.75));
-                    ctx.stroke_path(&j);
+                    draw_waterfall_connector(ctx, draw, r, to_v(b), bar);
                 }
                 if let Some(e) = &s.error_bars {
                     let (end, mid) = if horiz { (if v >= 0.0 { b } else { a }, r.center().y) } else { (if v >= 0.0 { b } else { a }, r.center().x) };
@@ -1580,32 +1610,94 @@ fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>, chart_marks: &m
                 if (draw.visible_value)(end)
                     && let Some(t) = bar_data_label(c, s, i)
                 {
-                    let lr = if horiz {
-                        Rect::new(r.x1 + 2.0, r.y0, r.x1 + 40.0, r.y1)
-                    } else {
-                        Rect::new(r.x0 - 10.0, r.y0 - base * 1.4, r.x1 + 10.0, r.y0)
-                    };
-                    let labels_edit = if draw.synthetic { Edit { capture: None, ..edit } } else { edit };
-                    labels_edit.label(
-                        ctx,
-                        rctx,
-                        m,
-                        ChartElement::DataLabel { series: *si, point: i },
-                        &t,
-                        lr,
-                        LabelStyle {
-                            size: base * 0.9,
-                            align: if horiz { Align::Left } else { Align::Center },
-                            anchor: if horiz { Anchor::Middle } else { Anchor::Bottom },
-                            col: text_col,
-                            bold: false,
-                        },
-                    );
+                    draw_bar_label(ctx, draw, ChartElement::DataLabel { series: *si, point: i }, r, &t);
                 }
             }
         }
     }
     err_marks
+}
+
+/// Bar `r` made `width` thick about its centre line: tall for a horizontal bar, wide for a
+/// vertical one.
+fn with_thickness(r: Rect, width: f64, horiz: bool) -> Rect {
+    let center = r.center();
+    if horiz {
+        Rect::new(r.x0, center.y - width * 0.5, r.x1, center.y + width * 0.5)
+    } else {
+        Rect::new(center.x - width * 0.5, r.y0, center.x + width * 0.5, r.y1)
+    }
+}
+
+/// Strokes bar `r` with its series' outline, when the series has one.
+fn stroke_bar_outline(ctx: &mut RenderContext, rctx: &Ctx, s: &deckcraft_model::chart::Series, r: Rect, m: Affine) {
+    if let Some((outline, width)) = bar_outline(rctx, s).filter(|o| o.1 > 0.0) {
+        ctx.set_transform(m);
+        ctx.set_paint(color(outline, 1.0));
+        ctx.set_stroke(kurbo::Stroke::new(width));
+        ctx.stroke_path(&r.to_path(0.1));
+    }
+}
+
+/// Draws the line from the end of waterfall bar `r` (`width` wide), at height `y`, across the gap to
+/// the next bar.
+fn draw_waterfall_connector(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>, r: Rect, y: f64, width: f64) {
+    let band = draw.band;
+    let (edge, distance) = if draw.chart.cat_reversed { (r.x0, width - band) } else { (r.x1, band - width) };
+    let mut line = BezPath::new();
+    line.move_to((edge, y));
+    line.line_to((edge + distance, y));
+    ctx.set_paint(color(Rgba::rgb(0xA6, 0xA6, 0xA6), 1.0));
+    ctx.set_stroke(kurbo::Stroke::new(0.75));
+    ctx.stroke_path(&line);
+}
+
+/// Draws a bar's data label `text`: to the right of a horizontal bar, above a vertical one.
+fn draw_bar_label(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>, element: ChartElement, r: Rect, text: &str) {
+    let (horiz, base, edit) = (draw.horiz, draw.base, draw.edit);
+    let (rect, align, anchor) = if horiz {
+        (Rect::new(r.x1 + 2.0, r.y0, r.x1 + 40.0, r.y1), Align::Left, Anchor::Middle)
+    } else {
+        (Rect::new(r.x0 - 10.0, r.y0 - base * 1.4, r.x1 + 10.0, r.y0), Align::Center, Anchor::Bottom)
+    };
+    let labels_edit = if draw.synthetic { Edit { capture: None, ..edit } } else { edit };
+    let style = LabelStyle { size: base * 0.9, align, anchor, col: draw.text_color, bold: false };
+    labels_edit.label(ctx, draw.rctx, draw.transform, element, Label { text, rect, style });
+}
+
+/// A series' per-point fills by point; when a point has more than one, the first wins.
+fn point_fill_map(s: &deckcraft_model::chart::Series) -> HashMap<usize, &Fill> {
+    let mut fills = HashMap::new();
+    for (point, fill) in &s.point_fills {
+        fills.entry(*point).or_insert(fill);
+    }
+    fills
+}
+
+/// Where a stacked bar of value `v` runs, from the category's running totals of positive and
+/// negative values, which it then adds to.
+fn stack_value(v: f64, positive: &mut f64, negative: &mut f64) -> (f64, f64) {
+    if v >= 0.0 {
+        let range = (*positive, *positive + v);
+        *positive += v;
+        range
+    } else {
+        let range = (*negative + v, *negative);
+        *negative += v;
+        range
+    }
+}
+
+/// The series colour slot of a waterfall bar running from `a` to `b`: 2 for a subtotal, 1 for a
+/// decrease and 0 for an increase.
+fn waterfall_color_slot(c: &Chart, i: usize, a: f64, b: f64) -> usize {
+    if c.subtotals.contains(&i) {
+        2
+    } else if b < a {
+        1
+    } else {
+        0
+    }
 }
 
 fn bar_data_label(c: &Chart, s: &deckcraft_model::chart::Series, i: usize) -> Option<String> {
@@ -1633,7 +1725,8 @@ mod bar_label_tests {
     }
 }
 
-fn draw_pie(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64, text_col: Rgba, edit: Edit<'_>) {
+fn draw_pie(ctx: &mut RenderContext, rctx: &Ctx, plot: Plot<'_>) {
+    let Plot { chart: c, transform: m, area, base, text_col, edit } = plot;
     let Some(s) = c.series.first() else { return };
     let vals: Vec<f64> = s.values.iter().map(|v| v.unwrap_or(0.0).max(0.0)).collect();
     let total: f64 = vals.iter().sum();
@@ -1683,15 +1776,17 @@ fn draw_pie(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rec
                 rctx,
                 m,
                 ChartElement::DataLabel { series: 0, point: i },
-                &c.data_label(s, *v),
-                Rect::new(lp.x - 30.0, lp.y - 10.0, lp.x + 30.0, lp.y + 10.0),
-                LabelStyle {
-                    size: base,
-                    align: Align::Center,
-                    anchor: Anchor::Middle,
-                    // On the slices themselves: white, unless the chart's text was given a colour.
-                    col: if c.text_color.is_some() { text_col } else { Rgba::WHITE },
-                    bold: false,
+                Label {
+                    text: &c.data_label(s, *v),
+                    rect: Rect::new(lp.x - 30.0, lp.y - 10.0, lp.x + 30.0, lp.y + 10.0),
+                    style: LabelStyle {
+                        size: base,
+                        align: Align::Center,
+                        anchor: Anchor::Middle,
+                        // On the slices themselves: white, unless the chart's text was given a colour.
+                        col: if c.text_color.is_some() { text_col } else { Rgba::WHITE },
+                        bold: false,
+                    },
                 },
             );
         }

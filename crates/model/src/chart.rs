@@ -1087,13 +1087,15 @@ mod tests {
 
     #[test]
     fn mekko_layout_uses_category_totals_as_default_width_and_normalizes_segments() {
-        let mut chart = Chart::default();
-        chart.kind = ChartType::PercentMekko;
-        chart.categories = vec!["Enterprise".into(), "Mid-market".into()];
-        chart.series = vec![
-            Series { name: "Company".into(), values: vec![Some(60.0), Some(30.0)], ..Default::default() },
-            Series { name: "Competitor".into(), values: vec![Some(40.0), Some(30.0)], ..Default::default() },
-        ];
+        let chart = Chart {
+            kind: ChartType::PercentMekko,
+            categories: vec!["Enterprise".into(), "Mid-market".into()],
+            series: vec![
+                Series { name: "Company".into(), values: vec![Some(60.0), Some(30.0)], ..Default::default() },
+                Series { name: "Competitor".into(), values: vec![Some(40.0), Some(30.0)], ..Default::default() },
+            ],
+            ..Default::default()
+        };
 
         let layout = chart.mekko_layout().expect("valid percentage Mekko data");
         assert_eq!(layout.categories.len(), 2);
@@ -1105,14 +1107,16 @@ mod tests {
 
     #[test]
     fn bar_mekko_uses_explicit_widths_and_absolute_component_heights() {
-        let mut chart = Chart::default();
-        chart.kind = ChartType::BarMekko;
-        chart.categories = vec!["A".into(), "B".into()];
-        chart.category_widths = vec![2.0, 3.0];
-        chart.series = vec![
-            Series { name: "One".into(), values: vec![Some(2.0), Some(3.0)], ..Default::default() },
-            Series { name: "Two".into(), values: vec![Some(3.0), Some(1.0)], ..Default::default() },
-        ];
+        let chart = Chart {
+            kind: ChartType::BarMekko,
+            categories: vec!["A".into(), "B".into()],
+            category_widths: vec![2.0, 3.0],
+            series: vec![
+                Series { name: "One".into(), values: vec![Some(2.0), Some(3.0)], ..Default::default() },
+                Series { name: "Two".into(), values: vec![Some(3.0), Some(1.0)], ..Default::default() },
+            ],
+            ..Default::default()
+        };
 
         let layout = chart.mekko_layout().expect("valid bar Mekko data");
         assert!((layout.categories[0].x_end - 0.4).abs() < 1e-12);
@@ -1123,10 +1127,12 @@ mod tests {
 
     #[test]
     fn mekko_layout_rejects_missing_negative_and_zero_total_inputs() {
-        let mut chart = Chart::default();
-        chart.kind = ChartType::PercentMekko;
-        chart.categories = vec!["A".into()];
-        chart.series = vec![Series { name: "One".into(), values: vec![Some(0.0)], ..Default::default() }];
+        let mut chart = Chart {
+            kind: ChartType::PercentMekko,
+            categories: vec!["A".into()],
+            series: vec![Series { name: "One".into(), values: vec![Some(0.0)], ..Default::default() }],
+            ..Default::default()
+        };
         assert_eq!(chart.mekko_layout(), Err(MekkoLayoutError::NonPositiveCategoryTotal));
         chart.series[0].values[0] = None;
         assert_eq!(chart.mekko_layout(), Err(MekkoLayoutError::MissingValue));

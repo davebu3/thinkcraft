@@ -43,6 +43,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("text", Class::Layer(2)),
     ("anim", Class::Layer(2)),
     ("format", Class::Layer(2)),
+    // `xlsx-source` reads cell ranges from .xlsx workbooks for linked charts; it has no workspace deps.
+    ("xlsx-source", Class::Layer(2)),
     ("render", Class::Layer(3)),
     ("pptx", Class::Layer(3)),
     ("ppt", Class::Layer(3)),

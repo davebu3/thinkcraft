@@ -89,7 +89,7 @@ pub(super) fn chart_annotations(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "chart.annotations";
     let source = p.get("annotations").ok_or_else(|| bad(CMD, "annotations are required"))?;
     let annotations: deckcraft_model::chart::ChartAnnotations =
-        serde_json::from_value(source.clone()).map_err(|error| bad(CMD, &error.to_string()))?;
+        serde_json::from_value(source.clone()).map_err(|error| bad(CMD, error.to_string()))?;
     with_chart(s, p, CMD, |chart| {
         annotations.validate(chart).map_err(|message| bad(CMD, message))?;
         if chart.annotations.marks.len() != annotations.marks.len() || annotations.axis_break.is_none() {
@@ -123,7 +123,7 @@ pub(super) fn chart_element_style(s: &mut Session, p: &Value) -> Result<Value> {
         let color = color_value(&Value::String(raw.to_owned())).ok_or_else(|| bad(CMD, "invalid color"))?;
         source["color"] = json!(color);
     }
-    let style: ChartElementStyle = serde_json::from_value(source).map_err(|error| bad(CMD, &error.to_string()))?;
+    let style: ChartElementStyle = serde_json::from_value(source).map_err(|error| bad(CMD, error.to_string()))?;
     edit_shapes(s, p, CMD, |shape| {
         if shape.locked {
             return Err(bad(CMD, "Unlock the chart before editing its elements."));
@@ -185,7 +185,7 @@ pub(super) fn chart_element_value(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn element_param(p: &Value, cmd: &str) -> Result<ChartElement> {
     let source = p.get("element").ok_or_else(|| bad(cmd, "element is required"))?;
-    serde_json::from_value(source.clone()).map_err(|error| bad(cmd, &error.to_string()))
+    serde_json::from_value(source.clone()).map_err(|error| bad(cmd, error.to_string()))
 }
 
 pub(super) fn chart_type_cmd(s: &mut Session, p: &Value) -> Result<Value> {
@@ -270,7 +270,7 @@ pub(super) fn chart_data_batch(s: &mut Session, p: &Value) -> Result<Value> {
                 .cloned()
                 .filter(Value::is_object)
                 .ok_or_else(|| bad("chart.dataBatch", "every text update needs source metadata"))?;
-            serde_json::to_string(&link).map_err(|error| bad("chart.dataBatch", &format!("could not save workbook link: {error}")))?;
+            serde_json::to_string(&link).map_err(|error| bad("chart.dataBatch", format!("could not save workbook link: {error}")))?;
             links.insert(field_id.to_owned(), link);
         }
         if values.is_empty() {
@@ -291,7 +291,7 @@ pub(super) fn chart_data_batch(s: &mut Session, p: &Value) -> Result<Value> {
                     // Serialize while still in the validation phase; the mutation below cannot
                     // discover malformed provenance after partially changing an earlier chart.
                     if let Some(link) = &update.link {
-                        serde_json::to_string(link).map_err(|error| bad("chart.dataBatch", &format!("could not save workbook link: {error}")))?;
+                        serde_json::to_string(link).map_err(|error| bad("chart.dataBatch", format!("could not save workbook link: {error}")))?;
                     }
                 } else if let Some((values, _)) = text_updates.get(&shape.id.0) {
                     let raw = shape
@@ -300,7 +300,7 @@ pub(super) fn chart_data_batch(s: &mut Session, p: &Value) -> Result<Value> {
                         .find(|(name, _)| name == "thinkcraft.textLink.v1")
                         .ok_or_else(|| bad("chart.dataBatch", "text target has no saved workbook link"))?;
                     let record: Value =
-                        serde_json::from_str(&raw.1).map_err(|error| bad("chart.dataBatch", &format!("saved text link is invalid: {error}")))?;
+                        serde_json::from_str(&raw.1).map_err(|error| bad("chart.dataBatch", format!("saved text link is invalid: {error}")))?;
                     let bindings =
                         record.get("bindings").and_then(Value::as_array).ok_or_else(|| bad("chart.dataBatch", "saved text bindings are invalid"))?;
                     if values.keys().any(|field_id| !bindings.iter().any(|binding| binding["fieldId"].as_str() == Some(field_id))) {
@@ -363,15 +363,15 @@ fn validate_xy_chart(chart: &Chart, update: &ChartDataUpdate, cmd: &str) -> Resu
         for (index, next) in series.iter_mut().enumerate() {
             let matches = chart.series.iter().filter(|current| current.name == next.name).collect::<Vec<_>>();
             let previous = if matches.len() == 1 { matches.first().copied() } else { chart.series.get(index) };
-            if next.x_values.is_empty() {
-                if let Some(previous) = previous {
-                    next.x_values = previous.x_values.clone();
-                }
+            if next.x_values.is_empty()
+                && let Some(previous) = previous
+            {
+                next.x_values = previous.x_values.clone();
             }
-            if next.sizes.is_empty() {
-                if let Some(previous) = previous {
-                    next.sizes = previous.sizes.clone();
-                }
+            if next.sizes.is_empty()
+                && let Some(previous) = previous
+            {
+                next.sizes = previous.sizes.clone();
             }
         }
     }
@@ -380,14 +380,14 @@ fn validate_xy_chart(chart: &Chart, update: &ChartDataUpdate, cmd: &str) -> Resu
     }
     for (index, item) in series.iter().enumerate() {
         if item.values.len() != categories.len() || item.x_values.len() != categories.len() {
-            return Err(bad(cmd, &format!("scatter/bubble series {} needs one X and Y value for every point", index + 1)));
+            return Err(bad(cmd, format!("scatter/bubble series {} needs one X and Y value for every point", index + 1)));
         }
         if item.x_values.iter().chain(&item.values).flatten().any(|value| !value.is_finite()) {
             return Err(bad(cmd, "scatter/bubble coordinates must be finite numbers or blank"));
         }
         if chart.kind == ChartType::Bubble {
             if item.sizes.len() != categories.len() {
-                return Err(bad(cmd, &format!("bubble series {} needs one Size value for every point", index + 1)));
+                return Err(bad(cmd, format!("bubble series {} needs one Size value for every point", index + 1)));
             }
             if item.sizes.iter().flatten().any(|size| !size.is_finite() || *size < 0.0) {
                 return Err(bad(cmd, "bubble sizes must be finite and non-negative"));
@@ -433,7 +433,7 @@ fn validate_percent_area(kind: ChartType, series: &[deckcraft_model::chart::Seri
                 None => {
                     return Err(bad(
                         cmd,
-                        &format!("100% stacked area requires complete values (series {}, category {})", series_index + 1, category_index + 1),
+                        format!("100% stacked area requires complete values (series {}, category {})", series_index + 1, category_index + 1),
                     ));
                 }
             }
@@ -639,7 +639,7 @@ fn apply_chart_data_update(shape: &mut Shape, update: &ChartDataUpdate, cmd: &st
     }
     chart.raw = None;
     if let Some(link) = &update.link {
-        let serialized = serde_json::to_string(link).map_err(|error| bad(cmd, &format!("could not save workbook link: {error}")))?;
+        let serialized = serde_json::to_string(link).map_err(|error| bad(cmd, format!("could not save workbook link: {error}")))?;
         shape.tags.retain(|(name, _)| name != WORKBOOK_LINK_TAG);
         shape.tags.push((WORKBOOK_LINK_TAG.into(), serialized));
     }
@@ -773,10 +773,10 @@ pub(super) fn chart_link_attempt(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad("chart.linkAttempt", "object has no saved workbook link"));
         };
         let mut record: Value =
-            serde_json::from_str(raw).map_err(|error| bad("chart.linkAttempt", &format!("saved workbook link is invalid: {error}")))?;
+            serde_json::from_str(raw).map_err(|error| bad("chart.linkAttempt", format!("saved workbook link is invalid: {error}")))?;
         if let Some(object) = record.as_object_mut() {
             object.insert("lastAttempt".into(), attempt.clone());
-            *raw = serde_json::to_string(&record).map_err(|error| bad("chart.linkAttempt", &format!("could not save link attempt: {error}")))?;
+            *raw = serde_json::to_string(&record).map_err(|error| bad("chart.linkAttempt", format!("could not save link attempt: {error}")))?;
             Ok(())
         } else {
             Err(bad("chart.linkAttempt", "saved workbook link is invalid"))
@@ -975,9 +975,9 @@ fn chart_number_format(p: &Value, key: &str) -> Result<Option<Option<String>>> {
         None => Ok(None),
         Some(Value::Null) => Ok(Some(None)),
         Some(value) => {
-            let format = value.as_str().ok_or_else(|| bad("chart.options", &format!("`{key}` must be a format string or null")))?;
+            let format = value.as_str().ok_or_else(|| bad("chart.options", format!("`{key}` must be a format string or null")))?;
             if format.len() > 255 {
-                return Err(bad("chart.options", &format!("`{key}` must not exceed 255 bytes")));
+                return Err(bad("chart.options", format!("`{key}` must not exceed 255 bytes")));
             }
             Ok(Some((!format.is_empty()).then(|| format.to_owned())))
         }

@@ -41,7 +41,7 @@ pub(super) fn thinkcraft_text_field_bind(s: &mut Session, p: &Value) -> Result<V
             .iter()
             .find(|(name, _)| name == THINKCRAFT_TEXT_LINK_TAG)
             .map(|(_, raw)| {
-                serde_json::from_str::<Value>(raw).map_err(|error| bad("thinkcraft.textFieldBind", &format!("saved text link is invalid: {error}")))
+                serde_json::from_str::<Value>(raw).map_err(|error| bad("thinkcraft.textFieldBind", format!("saved text link is invalid: {error}")))
             })
             .transpose()?
             .unwrap_or_else(|| json!({"schemaVersion":1,"bindings":[]}));
@@ -66,7 +66,7 @@ pub(super) fn thinkcraft_text_field_bind(s: &mut Session, p: &Value) -> Result<V
         shape.tags.retain(|(name, _)| name != THINKCRAFT_TEXT_LINK_TAG);
         shape.tags.push((
             THINKCRAFT_TEXT_LINK_TAG.into(),
-            serde_json::to_string(&record).map_err(|error| bad("thinkcraft.textFieldBind", &error.to_string()))?,
+            serde_json::to_string(&record).map_err(|error| bad("thinkcraft.textFieldBind", error.to_string()))?,
         ));
         selection.shapes = vec![id];
         selection.text = Some(TextSel { shape: id, anchor: caret, caret, ..Default::default() });
@@ -124,7 +124,7 @@ pub(super) fn thinkcraft_text_field_reset(s: &mut Session, p: &Value) -> Result<
             .find(|(name, _)| name == THINKCRAFT_TEXT_LINK_TAG)
             .ok_or_else(|| bad("thinkcraft.textFieldReset", "text box has no saved workbook link"))?;
         let mut record: Value =
-            serde_json::from_str(raw).map_err(|error| bad("thinkcraft.textFieldReset", &format!("saved text link is invalid: {error}")))?;
+            serde_json::from_str(raw).map_err(|error| bad("thinkcraft.textFieldReset", format!("saved text link is invalid: {error}")))?;
         let binding = record
             .get_mut("bindings")
             .and_then(Value::as_array_mut)
@@ -149,7 +149,7 @@ pub(super) fn thinkcraft_text_field_reset(s: &mut Session, p: &Value) -> Result<
         binding["literalOverride"] = json!(false);
         binding["candidateValue"] = Value::Null;
         binding["needsReview"] = Value::Null;
-        *raw = serde_json::to_string(&record).map_err(|error| bad("thinkcraft.textFieldReset", &error.to_string()))?;
+        *raw = serde_json::to_string(&record).map_err(|error| bad("thinkcraft.textFieldReset", error.to_string()))?;
         Ok(())
     })?;
     Ok(json!({"id":id,"fieldId":field_id}))
@@ -164,7 +164,7 @@ pub(super) fn apply_text_field_values(
 ) -> Result<()> {
     let (_, raw) =
         shape.tags.iter_mut().find(|(name, _)| name == THINKCRAFT_TEXT_LINK_TAG).ok_or_else(|| bad(cmd, "text box has no saved workbook link"))?;
-    let mut record: Value = serde_json::from_str(raw).map_err(|error| bad(cmd, &format!("saved text link is invalid: {error}")))?;
+    let mut record: Value = serde_json::from_str(raw).map_err(|error| bad(cmd, format!("saved text link is invalid: {error}")))?;
     let bindings = record.get_mut("bindings").and_then(Value::as_array_mut).ok_or_else(|| bad(cmd, "saved text link bindings are invalid"))?;
     let body = shape.text.as_mut().ok_or_else(|| bad(cmd, "linked text box has no text"))?;
     for binding in bindings.iter_mut() {
@@ -195,7 +195,7 @@ pub(super) fn apply_text_field_values(
             binding["candidateValue"] = json!(candidate);
         }
     }
-    *raw = serde_json::to_string(&record).map_err(|error| bad(cmd, &error.to_string()))?;
+    *raw = serde_json::to_string(&record).map_err(|error| bad(cmd, error.to_string()))?;
     Ok(())
 }
 
