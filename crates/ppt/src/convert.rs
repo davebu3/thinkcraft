@@ -742,7 +742,7 @@ impl<'a> Ctx<'a> {
         // The starts never decrease (a running sum), so both lookups are binary searches. A scan per
         // run, break and field made text with many runs quadratic: 1M one-character runs, about 10 MB
         // of file, took minutes.
-        let run_at = |starts: &[usize], i: usize| starts.partition_point(|&s| s <= i).checked_sub(1);
+        let run_at = |starts: &[usize], i: usize| starts_up_to(starts, i).checked_sub(1);
         let mut out = vec![];
         let mut start = 0usize;
         loop {
@@ -806,7 +806,7 @@ impl<'a> Ctx<'a> {
                     continue;
                 }
                 // A text run: up to the next format change, field, break or the paragraph's end.
-                let next_change = char_starts.get(char_starts.partition_point(|&s| s <= i)).copied().unwrap_or(end).min(end);
+                let next_change = char_starts.get(starts_up_to(&char_starts, i)).copied().unwrap_or(end).min(end);
                 let mut j = i;
                 while j < next_change && !fields.contains_key(&j) && chars.get(j) != Some(&0x0B) {
                     j += 1;
@@ -1050,6 +1050,30 @@ fn layout_kind(geom: u32) -> LayoutType {
         _ => LayoutType::TitleAndContent,
     }
 }
+
+/// How many of the run `starts` (a running sum, so never decreasing) are at or before character `i`:
+/// a binary search, so laying text into runs stays linear in the number of runs.
+fn starts_up_to(starts: &[usize], i: usize) -> usize {
+    starts.partition_point(|&s| {
+        run_lookup_step();
+        s <= i
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run start comparisons made on this thread, so a test can check how the work grows without timing it.
+    pub(crate) static RUN_LOOKUP_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn run_lookup_step() {
+    RUN_LOOKUP_STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn run_lookup_step() {}
 
 #[cfg(test)]
 mod tests {
